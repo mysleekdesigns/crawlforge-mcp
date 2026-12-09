@@ -223,8 +223,8 @@ For the full canonical capabilities reference (all tools, CLI commands, stealth 
 |------|---------|----------|
 | **Free** | 1,000 one-time | Testing & personal projects |
 | **Hobby** ($19) | 5,000 / month | Small projects & development |
-| **Professional** ($99) | 50,000 / month | Professional use & production |
-| **Business** ($399) | 250,000 / month | Large scale operations |
+| **Professional** ($99) | 100,000 / month | Professional use & production |
+| **Business** ($399) | 500,000 / month | Large scale operations |
 
 **All plans include:**
 - Access to all 31 tools
