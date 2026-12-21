@@ -261,6 +261,17 @@ describe('error-class hints', () => {
     assert.equal(classifyError({ error: 'Action failed: locator.waitFor: Timeout 1500ms exceeded.' }, '').cls, 'selector');
   });
 
+  test('the disabled executeJavaScript says do not retry, on both browser tools (fix plan 1.7)', () => {
+    const msg = 'JavaScript execution is disabled for security reasons. Set ALLOW_JAVASCRIPT_EXECUTION=true to enable.';
+    for (const tool of ['scrape_with_actions', 'browser_session']) {
+      const hint = hintOf(tool, textError(JSON.stringify({ success: false, error: `Action failed: ${msg}` })));
+      assert.equal(hint, CLASS_HINTS.js_disabled());
+    }
+    // Beside a wait that timed out, the refusal still decides the class.
+    assert.equal(classifyError({ error: `${msg}\nlocator.waitFor: Timeout 1500ms exceeded.` }, '').cls, 'js_disabled');
+    assert.match(CLASS_HINTS.js_disabled(), /do not retry/);
+  });
+
   test('a validation error names the parameter and says not to switch tools', () => {
     const zod = 'Content analysis failed: [\n  {\n    "expected": "number",\n    "code": "invalid_type",\n    "path": [\n      "options",\n      "maxTopics"\n    ],\n    "message": "Invalid input: expected number, received string"\n  }\n]';
     const hint = hintOf('analyze_content', { content: [{ type: 'text', text: JSON.stringify({ success: false, error: zod }) }] });

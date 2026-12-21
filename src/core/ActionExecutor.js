@@ -13,10 +13,14 @@ import { isRef, resolveRef, reresolveRef, captureSnapshot } from './browser/snap
 import { settlePage } from './browser/settle.js';
 import { handleConsent } from './browser/consent.js';
 import { stealthDocumentVerdict } from '../utils/stealthVerdict.js';
+import { cleanErrorText } from '../server/errorText.js';
 
 // Actions that can make the page send a request (follow a link, submit a form,
 // trigger a load): each waits out the page host's Crawl-delay first.
 const REQUESTING_ACTION_TYPES = new Set(['click', 'press', 'select', 'check']);
+// Actions whose result says whether they loaded a new document
+// (`actionResults[i].result.navigated`): the selector-timeout hint reads it.
+const NAVIGATED_REPORT_TYPES = new Set(['click', 'press', 'select', 'check', 'type']);
 
 // executeJavaScript hardening limits (only relevant when the deploy-time flag
 // ALLOW_JAVASCRIPT_EXECUTION=true is set; JS execution stays off by default).
@@ -52,35 +56,67 @@ const SELECTOR_WAIT_STATES = new Set(['attached', 'detached', 'visible', 'hidden
 const withoutHash = (url) => url.split('#')[0];
 
 /**
- * A failed action's message, naming its selector. Playwright names it only in
- * the "Call log:", which is stripped before the model reads the error (R25 3.2).
- */
-/**
- * The live `.value` of every input, textarea and select, in document order.
+ * The live `.value` of every input, textarea and select, in document order,
+ * plus `checked` for checkboxes and radios and the `selected` option indexes
+ * for selects.
  *
  * page.content() serializes attributes, and typing changes the property, not
  * the attribute: `input[type=number]@value` came back null after typing "42"
- * (live sweep 2026-10-20, 3.4). The serialized HTML's controls are matched to
- * these by position (ScrapeWithActionsTool.extractWithSelectors).
+ * (live sweep 2026-10-20, 3.4). A click on a radio sets `.checked` the same
+ * way, so `:checked` never matched (live test 2026-12-21). The serialized
+ * HTML's controls are matched to these by position
+ * (ScrapeWithActionsTool.extractWithSelectors).
  * @param {Page} page - Playwright page
- * @returns {Promise<Array<{tag: string, value: string}>>} [] when the page cannot answer
+ * @returns {Promise<Array<{tag: string, value: string, checked?: boolean, selected?: number[]}>>}
+ *   [] when the page cannot answer
  */
 async function readFormValues(page) {
   try {
     return await page.evaluate(() => Array.from(
       document.querySelectorAll('input, textarea, select'),
-      (el) => ({ tag: el.localName, value: el.value })
+      (el) => {
+        const entry = { tag: el.localName, value: el.value };
+        if (el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+          entry.checked = el.checked;
+        } else if (el.localName === 'select') {
+          entry.selected = Array.from(el.options).flatMap((option, i) => (option.selected ? [i] : []));
+        }
+        return entry;
+      }
     ));
   } catch (_) {
     return [];
   }
 }
 
+const DETACHED_ERROR = /detached from the DOM|not attached to the DOM/i;
+// The selectors a snapshot ref resolves to: `aria-ref=f1e6` from the native
+// snapshot, `[data-cf-ref="e1"]` from the walk (quotes may come escaped).
+const INTERNAL_REF = /aria-ref=[a-z0-9]+|\[data-cf-ref=\\?"?e\d+\\?"?\]/gi;
+const DETACHED_MARKER = 'the element was detached from the DOM: the page re-rendered it';
+
+/**
+ * A failed action's message, naming its selector. Playwright names it only in
+ * the "Call log:", which is stripped before the model reads the error (R25 3.2).
+ *
+ * Cleaned here, not only by withAuth: with continueOnActionError the chain
+ * succeeds, and withAuth cleans failed results only, so per-action errors kept
+ * ANSI codes, the call log and internal `aria-ref=` locators. A detached
+ * element is often named only in the call log, so it is marked before the log
+ * goes, and the selector-timeout hint reads the marker.
+ */
 function actionErrorMessage(action, error) {
-  const firstLine = String(error.message).split('\n')[0];
+  const raw = String(error?.message ?? error);
+  let message = cleanErrorText(raw);
+  if (DETACHED_ERROR.test(raw) && !message.includes(DETACHED_MARKER)) {
+    message = `${message} (${DETACHED_MARKER})`;
+  }
+  const ref = [action.selector, action.toElement].find(isRef);
+  if (ref) message = message.replace(INTERNAL_REF, ref);
+  const firstLine = message.split('\n')[0];
   return action.selector && !firstLine.includes(action.selector)
-    ? `${action.type} on selector "${action.selector}": ${error.message}`
-    : error.message;
+    ? `${action.type} on selector "${action.selector}": ${message}`
+    : message;
 }
 
 // Action schemas
@@ -854,6 +890,7 @@ export class ActionExecutor extends EventEmitter {
     // A navigate leaves the page it is on and gates the URL it is sent to.
     if (action.type !== 'navigate') await this.assertPageAllowed(page, browserOptions);
     const urlBefore = page.url();
+    const loadsBefore = page.__crawlforgeDocLoads ?? 0;
     // A navigate waits its turn in its own pre-flight; these can send the page
     // somewhere too, and the request goes out before anything can ask.
     if (REQUESTING_ACTION_TYPES.has(action.type)) await paceBrowserAction(urlBefore);
@@ -863,13 +900,19 @@ export class ActionExecutor extends EventEmitter {
     // navigation nobody asked for by name. It has just passed the gate above;
     // it gets the same wall check and the same `navigations` entry a navigate
     // action's does, with `trigger` naming the action that caused it (R24: the
-    // chain reported only its start URL). A fragment change is the same document.
-    if (action.type !== 'navigate' && executionContext?.navigations &&
-        withoutHash(page.url()) !== withoutHash(urlBefore)) {
+    // chain reported only its start URL). A fragment change is the same
+    // document; a reload of the same URL (a form posted back to itself) is a
+    // new one, seen by the document-load counter.
+    const navigated = withoutHash(page.url()) !== withoutHash(urlBefore) ||
+      (page.__crawlforgeDocLoads ?? 0) !== loadsBefore;
+    if (action.type !== 'navigate' && executionContext?.navigations && navigated) {
       executionContext.navigations.push({
         ...await this.checkNavigation(page, page.url(), browserOptions),
         trigger: action.type
       });
+    }
+    if (NAVIGATED_REPORT_TYPES.has(action.type) && actionResult && typeof actionResult === 'object') {
+      actionResult.navigated = navigated;
     }
     return actionResult;
   }
@@ -1222,9 +1265,11 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const locator = this.elementLocator(page, action.selector);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
-    
+    // Human-paced clicks only on a page opened in stealth. The simulator
+    // drops position and force, so a click that asks for either takes the
+    // locator path even there.
+    const humanBehaviorSimulator = (action.position || action.force) ? null : this.humanSimulatorFor(page);
+
     if (humanBehaviorSimulator) {
       // The simulator drives the mouse by selector, so the element still has to
       // be there before it starts (locator.click() would have waited for it).
@@ -1278,8 +1323,8 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const locator = this.elementLocator(page, action.selector);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
+    // Human-paced typing only on a page opened in stealth.
+    const humanBehaviorSimulator = this.humanSimulatorFor(page);
 
     if (action.clear) {
       await locator.selectText({ timeout });
@@ -1342,9 +1387,9 @@ export class ActionExecutor extends EventEmitter {
   async executeScrollAction(page, action) {
     const timeout = this.actionTimeout(action);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
-    
+    // Human-paced scrolling only on a page opened in stealth.
+    const humanBehaviorSimulator = this.humanSimulatorFor(page);
+
     if (action.toElement) {
       if (humanBehaviorSimulator) {
         // Use human-like scrolling to element
@@ -1426,8 +1471,19 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const values = action.values?.length ? action.values : [action.value];
 
-    const selected = await this.elementLocator(page, action.selector)
-      .selectOption(values, { timeout });
+    let locator = this.elementLocator(page, action.selector);
+    // A multi-select's options are reffed one by one, so a caller may name an
+    // option's ref; selectOption needs the <select> that holds it. Probed only
+    // for refs, which were already found up front, so a missing element does
+    // not wait twice.
+    if (isRef(action.selector)) {
+      const isOption = await locator
+        .evaluate((el) => el.localName === 'option', undefined, { timeout: Math.min(timeout, 2000) })
+        .catch(() => false);
+      if (isOption) locator = locator.locator('xpath=ancestor::select[1]');
+    }
+
+    const selected = await locator.selectOption(values, { timeout });
 
     // Faceted-search dropdowns commonly submit the form on change, so let any
     // navigation commit before the next action runs.
@@ -1587,12 +1643,14 @@ export class ActionExecutor extends EventEmitter {
     if (page.url() === previousUrl) {
       await page.waitForURL((url) => url.href !== previousUrl, { timeout: 2000 }).catch(() => {});
     }
+    // On a line of its own: appended to Playwright's message it joined the
+    // last indented "Call log:" line, and cleanErrorText drops the log.
     try {
       await this.navigateToUrl(page, previousUrl, { browserOptions });
-      error.message += ` The page was returned to ${previousUrl} by loading it again; ` +
+      error.message += `\nThe page was returned to ${previousUrl} by loading it again; ` +
         'state held only in the page (unsaved form input, script state) was lost.';
     } catch (_) {
-      error.message += ` The page could not be returned to ${previousUrl} and is now ${page.url()}.`;
+      error.message += `\nThe page could not be returned to ${previousUrl} and is now ${page.url()}.`;
     }
   }
 
@@ -1884,11 +1942,25 @@ export class ActionExecutor extends EventEmitter {
       }
     });
 
+    // Main-frame documents loaded so far. A login POST that 302s back to the
+    // same URL leaves page.url() unchanged, so the URL alone misses it;
+    // pushState and fragment changes fire no DOMContentLoaded, so they don't
+    // move this.
+    page.__crawlforgeDocLoads = 0;
+    page.on?.('domcontentloaded', () => {
+      page.__crawlforgeDocLoads++;
+    });
+
     try {
       // Apply CloudFlare and reCAPTCHA detection if stealth mode is enabled
       if (isStealth && this.browserProcessor.stealthManager) {
-        // Initialize human behavior simulator for the page
-        await this.browserProcessor.stealthManager.initializeHumanBehaviorSimulator();
+        // The simulator is stamped on this page, not read off the shared
+        // stealth manager: the manager keeps it until cleanup, and every
+        // later non-stealth chain, session or scrape on this executor would
+        // otherwise get simulated clicks and ~190 ms/char typing. A page
+        // stamp rather than browserOptions because browser_session act
+        // passes no stealth flag.
+        page.__crawlforgeHuman = await this.browserProcessor.stealthManager.initializeHumanBehaviorSimulator();
       }
 
       // Navigate to URL. The pre-flight above repeats inside navigateToUrl —
@@ -1926,15 +1998,25 @@ export class ActionExecutor extends EventEmitter {
   }
   
   /**
+   * The human-behaviour simulator for this page, or null. Set only by
+   * initializePage on a stealth page; plain pages always get standard
+   * Playwright input, whatever the shared stealth manager holds.
+   * @param {Page} page - Playwright page
+   * @returns {Object|null} HumanBehaviorSimulator or null
+   */
+  humanSimulatorFor(page) {
+    return page?.__crawlforgeHuman || null;
+  }
+
+  /**
    * Simulate initial human behavior when landing on a page
    * @param {Page} page - Playwright page
    * @returns {Promise<void>}
    */
   async simulateInitialPageInteraction(page) {
-    if (!this.browserProcessor.stealthManager?.humanBehaviorSimulator) return;
-    
-    const simulator = this.browserProcessor.stealthManager.humanBehaviorSimulator;
-    
+    const simulator = this.humanSimulatorFor(page);
+    if (!simulator) return;
+
     // Brief reading time for page load
     await simulator.simulateReadingTime(page);
     

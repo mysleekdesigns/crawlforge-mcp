@@ -47,7 +47,15 @@ const PAGES = {
   '/stale': `<html><body style="margin:0">
 <button id="gone">still here</button>
 </body></html>`,
-  '/page2': '<html><body><h1 id="page2marker">Page Two</h1></body></html>'
+  '/page2': '<html><body><h1 id="page2marker">Page Two</h1></body></html>',
+  // A multi-select: @e1 is the listbox, @e2..@e4 its options (fix plan 1.4).
+  '/multi': `<html><body style="margin:0">
+<label for="cars">Cars</label>
+<select id="cars" multiple onchange="picked.textContent = Array.from(this.selectedOptions, (o) => o.value).join(',')">
+<option value="volvo">Volvo</option><option value="saab">Saab</option><option value="audi">Audi</option>
+</select>
+<div id="picked"></div>
+</body></html>`
 };
 
 const server = http.createServer((req, res) => {
@@ -172,6 +180,31 @@ describe('ActionExecutor snapshot refs', { skip: !browser && 'Chromium not insta
       // opens with a fixed 1000ms delay, so anything under that proves the
       // action failed instead of spending the recovery budget.
       assert.ok(failed.executionTime < 900, `expected a prompt failure, took ${failed.executionTime}ms`);
+    });
+  });
+
+  test('a multi-select listbox ref selects several values', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/multi`, {
+        actions: [{ type: 'snapshot' }, { type: 'select', selector: '@e1', values: ['volvo', 'audi'] }]
+      });
+
+      assert.equal(result.success, true, result.error);
+      assert.match(result.results[0].result.tree, /@e1 \[listbox\] "Cars"/);
+      assert.deepEqual(result.results[1].result.selected, ['volvo', 'audi']);
+      assert.match(result.finalHtml, /<div id="picked">volvo,audi<\/div>/);
+    });
+  });
+
+  test('an option ref selects on the select that holds it', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/multi`, {
+        actions: [{ type: 'snapshot' }, { type: 'select', selector: '@e3', values: ['saab', 'audi'], retries: 0 }]
+      });
+
+      assert.equal(result.success, true, result.error);
+      assert.match(result.results[0].result.tree, /@e3 \[option\] "Saab"/);
+      assert.deepEqual(result.results[1].result.selected, ['saab', 'audi']);
     });
   });
 });

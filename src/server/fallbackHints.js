@@ -121,6 +121,10 @@ export const CLASS_HINTS = Object.freeze({
     (tool === 'browser_session'
       ? 'Take another snapshot and act on its refs: navigation invalidates them.'
       : 'Check the selectors against scrape formats:["html"] output, or use extract_structured when the markup varies.'),
+  // A server-wide switch, not a page problem: every retry is refused the same way.
+  js_disabled: () =>
+    'executeJavaScript is turned off on this server and refused on every call - do not retry it. ' +
+    'Read values with extractionOptions.selectors (append @attr for an attribute), or use extract_embedded_state for a framework payload.',
   unknown_context: () =>
     'That contextId is not open in this server process (never created, already cleaned up, or lost on a restart). Run stealth_mode operation:"create_context" first and pass the contextId it returns.'
 });
@@ -173,6 +177,8 @@ export function classifyError(parsed, text) {
   if (/\bContext not found\b/.test(msg)) return { cls: 'unknown_context' };
   // extract_with_llm: 'Ollama model "x" is not pulled. Run: "ollama pull x"' - Ollama is up, the model is missing.
   if (/\bOllama model "[^"]*" is not pulled\b/.test(msg)) return { cls: 'model_not_pulled' };
+  // Before timeout and selector: the refusal can sit beside a failed wait.
+  if (/JavaScript execution is disabled/.test(msg)) return { cls: 'js_disabled' };
   const timedOut = /\btime[ds]? ?out\b|\bTimeout \d+ ?ms exceeded|\bETIMEDOUT\b|aborted due to timeout/i.test(msg);
   // A selector that matched nothing is a selector problem, not a slow site.
   // Playwright's "Call log: waiting for locator(...)" is stripped before this

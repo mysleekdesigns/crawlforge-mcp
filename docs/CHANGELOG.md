@@ -15,6 +15,30 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   already did. `CACHE_DIR` still overrides the cache location, and the sitemap
   cache now follows `CACHE_DIR` and `CACHE_ENABLE_DISK` instead of always
   writing to `./cache/sitemaps`.
+- **`scrape_with_actions` and `browser_session` use plain input unless the
+  page was opened in stealth.** The stealth browser's human-behaviour
+  simulator, created by the first stealth chain or `stealth_mode` call, stayed
+  on the shared executor, so every later plain chain got simulated clicks (a
+  link below the fold was clicked outside the window and did not navigate) and
+  about 190 ms per typed character. The simulator is now tied to the stealth
+  page, it scrolls an element into view before clicking it, and a click with
+  `position` or `force` always takes the standard path.
+- **A form posted back to the same URL is a navigation.** A login that 302s
+  back to `/login` now gets its own `navigations` entry, and click, press,
+  select, check and type results carry `navigated`.
+- **`:checked`, `[checked]` and `option:checked` in `extractionOptions.selectors`
+  reflect the state after the actions**, not the page's HTML defaults.
+- **A `<select multiple>` gets a snapshot ref** (role `listbox`, both snapshot
+  sources), and a `select` action on one of its option refs acts on the select.
+- **`formats: ["json"]` alone gets the whole page text** when Readability kept
+  only one block of a list page.
+- **Per-action errors are cleaned** (no ANSI codes, Playwright call log or
+  internal `aria-ref=` locators; the caller's `@e` ref is named) when
+  `continueOnActionError` lets the chain succeed.
+- **The disabled `executeJavaScript` gets its own next step** (do not retry;
+  use `extractionOptions.selectors` or `extract_embedded_state`).
+- **A chain that succeeds past failed actions says so in `warnings`**, naming
+  up to five `actionResults` indexes.
 
 ## [6.25.1] - 2026-11-12
 

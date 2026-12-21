@@ -56,7 +56,7 @@ const REF_PATTERN = /^@e[1-9]\d*$/;
 // Shared by both sources: the walk gets them as arguments, the translation of
 // the native snapshot reads them directly.
 const INTERACTIVE_ROLES = [
-  'button', 'link', 'checkbox', 'radio', 'textbox', 'combobox', 'menuitem',
+  'button', 'link', 'checkbox', 'radio', 'textbox', 'combobox', 'listbox', 'menuitem',
   'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'option', 'searchbox',
   'slider', 'spinbutton'
 ];
@@ -122,7 +122,11 @@ function snapshotScript({
     if (tag === 'input') return INPUT_ROLES[(el.getAttribute('type') || 'text').toLowerCase()] || tag;
     if (tag === 'a') return el.hasAttribute('href') ? 'link' : tag;
     if (tag === 'button' || tag === 'summary') return 'button';
-    if (tag === 'select') return 'combobox';
+    // A multi-select or a select drawn as a list (size > 1) is a listbox in
+    // ARIA, as the native snapshot reports it; a dropdown is a combobox.
+    if (tag === 'select') {
+      return el.multiple || Number(el.getAttribute('size')) > 1 ? 'listbox' : 'combobox';
+    }
     if (tag === 'textarea') return 'textbox';
     if (/^h[1-6]$/.test(tag)) return 'heading';
     return LANDMARK_TAGS[tag] || tag;

@@ -274,6 +274,29 @@ const ScrapeWithActionsSchema = z.object({
   { message: 'recordingName is required when record is true' }
 );
 
+/**
+ * Write the live checkbox/radio `checked` and select `selected` state onto the
+ * serialized copy, matched by position and tag as `@value` is. When the
+ * control counts differ (a control added or removed between the two reads)
+ * the copy is left as it is: a shifted mapping would mark the wrong boxes.
+ */
+function syncFormState($, controls, formValues) {
+  if (!Array.isArray(formValues) || formValues.length !== controls.length) return;
+  if (!controls.every((el, i) => formValues[i]?.tag === el.name)) return;
+  controls.forEach((el, i) => {
+    const live = formValues[i];
+    if (typeof live.checked === 'boolean') {
+      if (live.checked) $(el).attr('checked', 'checked');
+      else $(el).removeAttr('checked');
+    } else if (Array.isArray(live.selected)) {
+      $(el).find('option').each((j, option) => {
+        if (live.selected.includes(j)) $(option).attr('selected', 'selected');
+        else $(option).removeAttr('selected');
+      });
+    }
+  });
+}
+
 export class ScrapeWithActionsTool extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -575,8 +598,20 @@ export class ScrapeWithActionsTool extends EventEmitter {
       status: chainResult?.navigationStatus ?? null
     }, { allowEmpty: true, fetcher: browserOptions.stealthMode?.enabled ? 'the stealth browser' : 'the browser' });
 
+    const success = chainResult.success && verdict.success;
+    // continueOnError lets a chain succeed past failed actions; say so where
+    // the caller looks first, not only in actionResults (fix plan 1.8).
+    const failedIndexes = actionResults.flatMap((r, i) => (r.success ? [] : [i]));
+    if (success && failedIndexes.length > 0) {
+      const named = failedIndexes.slice(0, 5).map((i) => `actionResults[${i}] ${actionResults[i].type}`);
+      warnings.push(
+        `${failedIndexes.length} of ${actionResults.length} actions failed and the chain went on: ` +
+        named.join(', ') + (failedIndexes.length > 5 ? ', ...' : '')
+      );
+    }
+
     return {
-      success: chainResult.success && verdict.success,
+      success,
       sessionId: sessionContext.id,
       url: params.url,
       // Where the chain ended: a click, a form submit or a redirect moves the
@@ -742,6 +777,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
       result: result.result,
       recovered: result.recovered,
       recoveryStrategy: result.recoveryStrategy,
+      // click/press/select/check/type: whether the action loaded a document.
+      navigated: result.navigated,
       jsResult: result.type === 'executeJavaScript' && result.result ? result.result.result : undefined
     }));
   }
@@ -821,8 +858,11 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
       // extractContent never honoured customSelectors, so extractionOptions.
       // selectors only ever surfaced inside captureIntermediateStates. Run them
-      // over the post-action DOM here, the one place every caller reads.
-      if (chainResult?.finalHtml && (params.extractionOptions?.selectors || params.formats?.includes('text'))) {
+      // over the post-action DOM here, the one place every caller reads. The
+      // readable-vs-body text choice below runs for every format: json alone
+      // carries the text too, and on a list page it returned one Readability
+      // card out of twenty (live test 2026-12-21).
+      if (chainResult?.finalHtml) {
         const $ = load(chainResult.finalHtml);
         // Never rendered as text — the same strip the batch worker does (R15).
         $('script, style, noscript, template').remove();
@@ -952,11 +992,15 @@ export class ScrapeWithActionsTool extends EventEmitter {
    * scrape_structured. `@value` on an input, textarea or select reads what the
    * control holds now — typed or selected — from `formValues` (captured from
    * the live page, in document order); every other `@attr` reads the
-   * attribute as the page's HTML has it.
+   * attribute as the page's HTML has it. Checkbox, radio and option state
+   * from `formValues` is written onto this copy first, so `:checked`,
+   * `[checked]` and `option:checked` reflect what the actions did; the live
+   * page is never touched.
    */
   extractWithSelectors($, selectors, formValues = []) {
     const extracted = {};
     const controls = $('input, textarea, select').toArray();
+    syncFormState($, controls, formValues);
 
     const read = (el, attribute) => {
       if (!attribute) return elementText($, el);

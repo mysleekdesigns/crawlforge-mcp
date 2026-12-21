@@ -94,4 +94,45 @@ describe('HumanBehaviorSimulator.simulateClick', () => {
     assert.deepEqual(page.calls.waitForSelector[0].options, { timeout: 4000 });
     assert.deepEqual(page.calls.clicks[0].options, { button: 'left' });
   });
+
+  test('the element is scrolled into view before its box is read', async () => {
+    const simulator = new HumanBehaviorSimulator();
+    const order = [];
+    let scrolled = false;
+    const page = fakePage({ moveMs: 0 });
+    page.viewportSize = () => ({ width: 1280, height: 720 });
+    page.waitForSelector = async () => ({
+      scrollIntoViewIfNeeded: async () => { order.push('scroll'); scrolled = true; },
+      boundingBox: async () => {
+        order.push('box');
+        // Below the fold until scrolled, inside the window after.
+        return scrolled ? { x: 100, y: 300, width: 80, height: 20 } : { x: 100, y: 2300, width: 80, height: 20 };
+      },
+      click: async () => { order.push('element.click'); }
+    });
+
+    await simulator.simulateClick(page, '#next');
+
+    assert.deepEqual(order, ['scroll', 'box']);
+    assert.equal(page.calls.clicks.length, 1, 'the mouse click landed inside the window');
+    assert.ok(page.calls.clicks[0].y < 720, 'y: ' + page.calls.clicks[0].y);
+  });
+
+  test('a point still outside the window falls back to the element click', async () => {
+    const simulator = new HumanBehaviorSimulator();
+    const elementClicks = [];
+    const page = fakePage({ moveMs: 0 });
+    page.viewportSize = () => ({ width: 1280, height: 720 });
+    page.waitForSelector = async () => ({
+      scrollIntoViewIfNeeded: async () => {},
+      boundingBox: async () => ({ x: 100, y: 2300, width: 80, height: 20 }),
+      click: async (options) => { elementClicks.push(options); }
+    });
+
+    await simulator.simulateClick(page, '#next', { button: 'left', timeout: 4000 });
+
+    assert.equal(page.calls.clicks.length, 0, 'no mouse click outside the window');
+    assert.equal(page.calls.moves, 0);
+    assert.deepEqual(elementClicks, [{ button: 'left', timeout: 4000 }]);
+  });
 });

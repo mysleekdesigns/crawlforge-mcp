@@ -109,6 +109,48 @@ describe('scrapeWithActions tool (real module)', () => {
     assert.match(result.content.text, /Paragraph 11/);
   });
 
+  test('formats:["json"] alone gets the whole body when Readability kept one card (fix plan 1.5)', async () => {
+    const cards = Array.from({ length: 20 }, (_, i) => `<article class="product"><h3>Book ${i}</h3><p>£${10 + i}.00</p><button>Add to basket</button></article>`).join('');
+    const finalHtml = `<html><body><section>${cards}</section></body></html>`;
+    tool = new ScrapeWithActionsTool({
+      actionExecutor: makeFakeExecutor({ onExecute: (url, chain) => makeFakeChainResult(chain.actions, { finalHtml, finalUrl: url }) }),
+      // Readability's pick on books.toscrape.com: one card.
+      extractContentTool: { execute: async () => ({ success: true, content: { text: 'Book 0 £10.00 Add to basket' }, metadata: {}, extractionMethod: 'readability' }) },
+      enableLogging: false
+    });
+    const result = await tool.execute({ url: 'https://example.com/books', actions: [WAIT_ACTION], formats: ['json'] });
+    assert.equal(result.success, true, result.error);
+    const finalContent = result.content.json.finalContent;
+    assert.equal(finalContent.textSource, 'body');
+    assert.equal(finalContent.text.match(/Add to basket/g).length, 20);
+  });
+
+  test('a successful chain with failed actions names them in warnings (fix plan 1.8)', async () => {
+    tool = new ScrapeWithActionsTool({
+      actionExecutor: makeFakeExecutor({
+        onExecute: (url, chain) => {
+          const result = makeFakeChainResult(chain.actions, { finalUrl: url });
+          result.results[0] = { ...result.results[0], success: false, error: 'refused' };
+          result.results[1] = { ...result.results[1], success: false, error: 'refused' };
+          return result;
+        }
+      }),
+      enableLogging: false
+    });
+    const result = await tool.execute({
+      url: 'https://example.com/',
+      actions: [
+        { type: 'navigate', url: 'https://example.com/a', continueOnError: true },
+        { type: 'navigate', url: 'https://example.com/b', continueOnError: true },
+        WAIT_ACTION
+      ]
+    });
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(result.warnings, [
+      '2 of 3 actions failed and the chain went on: actionResults[0] navigate, actionResults[1] navigate'
+    ]);
+  });
+
   test('constructor wires the injected actionExecutor (no browser launched)', () => {
     assert.ok(tool.actionExecutor);
     assert.ok(tool.extractContentTool, 'a real ExtractContentTool is constructed by default');
@@ -474,6 +516,68 @@ describe('scrapeWithActions — extractionOptions.selectors keep table structure
     assert.equal(x.wrapper, 'Bitcoin Price History\nDate | Open* | High\nSep 03, 2026 | $77,300.17 | $82,262.21\nSep 02, 2026 | $77,402.14 | $77,737.55\n* Earliest data in range');
     assert.deepEqual(x.dates, ['Sep 03, 2026', 'Sep 02, 2026'], 'a multi-match selector still returns an array of cell strings');
     assert.equal(x.heading, 'Bitcoin Price History');
+  });
+});
+
+// Fix plan 1.3 (SCRAPE_WITH_ACTIONS_FIX_PLAN): clicking a radio sets the
+// `.checked` property, which page.content() never serializes, so `:checked`
+// matched the HTML defaults, not what the actions did (httpbin /forms/post).
+describe('scrapeWithActions — :checked and option:checked reflect the live form state', () => {
+  const FORM_HTML = `<html><body><form>
+<input name="custname" value="">
+<input type="radio" name="size" value="small" checked>
+<input type="radio" name="size" value="medium">
+<input type="checkbox" name="topping" value="bacon" checked>
+<input type="checkbox" name="topping" value="onion">
+<select name="drink"><option value="tea" selected>Tea</option><option value="coffee">Coffee</option></select>
+</form></body></html>`;
+  // What the live page reported after clicking size=medium, topping=onion,
+  // unticking bacon and choosing coffee.
+  const LIVE = [
+    { tag: 'input', value: 'Ada' },
+    { tag: 'input', value: 'small', checked: false },
+    { tag: 'input', value: 'medium', checked: true },
+    { tag: 'input', value: 'bacon', checked: false },
+    { tag: 'input', value: 'onion', checked: true },
+    { tag: 'select', value: 'coffee', selected: [1] }
+  ];
+  const SELECTORS = {
+    sizeChecked: 'input[name=size]:checked@value',
+    toppingChecked: 'input[name=topping][checked]@value',
+    drink: 'select[name=drink] option:checked@value',
+    name: 'input[name=custname]@value'
+  };
+
+  async function run(finalFormValues) {
+    const tool = new ScrapeWithActionsTool({
+      actionExecutor: makeFakeExecutor({
+        onExecute: (url, chain) => makeFakeChainResult(chain.actions, { finalHtml: FORM_HTML, finalUrl: url, finalFormValues })
+      }),
+      enableLogging: false
+    });
+    const result = await tool.execute({
+      url: 'https://example.com/form',
+      actions: [WAIT_ACTION],
+      formats: ['json'],
+      extractionOptions: { selectors: SELECTORS }
+    });
+    assert.equal(result.success, true, result.error);
+    return result.content.json.extracted;
+  }
+
+  test('the state after the actions, not the HTML defaults', async () => {
+    const x = await run(LIVE);
+    assert.equal(x.sizeChecked, 'medium');
+    assert.equal(x.toppingChecked, 'onion');
+    assert.equal(x.drink, 'coffee');
+    assert.equal(x.name, 'Ada');
+  });
+
+  test('a control-count mismatch leaves the HTML defaults alone', async () => {
+    const x = await run(LIVE.slice(0, 5));
+    assert.equal(x.sizeChecked, 'small');
+    assert.equal(x.toppingChecked, 'bacon');
+    assert.equal(x.drink, 'tea');
   });
 });
 
