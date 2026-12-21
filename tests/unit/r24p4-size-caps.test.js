@@ -144,10 +144,11 @@ test('4.3 map_site: shaped with the counts inline, and the shaped result fits th
 test('4.3 agent: a prose answer is the text view; the sources stay inline', async () => {
   const answer = 'The answer. '.repeat(500);
   const result = { success: true, answer, search_results: [{ url: 'https://a.example' }], evidence: [{ url: 'https://a.example' }], degraded: false, steps: 2, urls_fetched: 1, provenance: { checked: true, unverified: [] } };
-  const { body } = await send('agent', result, { prompt: 'q', max_inline_chars: 2000 });
+  const { body, sent } = await send('agent', result, { prompt: 'q', max_inline_chars: 2000 });
   assert.equal(body.truncated, true);
   assert.equal(body.view_path, 'answer');
-  assert.equal(body.preview, answer.slice(0, 2000));
+  assert.ok(body.preview.length > 0 && answer.startsWith(body.preview));
+  assert.ok(sent.content[0].text.length <= 2000, 'the whole response, _cost included, is within the cap (fix plan 6.1)');
   assert.deepEqual(body.evidence, [{ url: 'https://a.example' }]);
   assert.deepEqual(body.provenance, { checked: true, unverified: [] });
   const read = await readBack({ handle: body.result_handle, operation: 'slice', offset: 5000, length: 12 });
@@ -159,10 +160,11 @@ test('4.3 generate_llms_txt: llms-full.txt is the view, llms.txt and the object 
   const short = '# Site\n\n> A site.\n';
   const warnings = [{ type: 'robots', message: '3 discovered URL(s) were left out because robots.txt disallows them for CrawlForge.' }];
   const result = { baseUrl: 'https://site.example', analysisStats: { pagesAnalyzed: 3 }, files: { 'llms.txt': short, 'llms-full.txt': full }, recommendations: [], complianceLevel: 'standard', warnings };
-  const { body } = await send('generate_llms_txt', result, { url: 'https://site.example', max_inline_chars: 2000 });
+  const { body, sent } = await send('generate_llms_txt', result, { url: 'https://site.example', max_inline_chars: 2000 });
   assert.equal(body.truncated, true);
   assert.equal(body.view_path, 'files.llms-full.txt');
-  assert.equal(body.preview, full.slice(0, 2000));
+  assert.ok(body.preview.length > 0 && full.startsWith(body.preview));
+  assert.ok(sent.content[0].text.length <= 2000);
   assert.deepEqual(body.files, { 'llms.txt': short });
   assert.deepEqual(body.analysisStats, { pagesAnalyzed: 3 });
   assert.deepEqual(body.warnings[0], warnings[0], 'a {type, message} warning is not dropped');
@@ -194,9 +196,9 @@ test('4.3 track_changes: list operations and compare are shaped, a baseline is n
 test('4.3 track_changes export_history as csv: the csv is the text view', () => {
   const csv = 'timestamp,url\n' + Array.from({ length: 200 }, (_, i) => `${i},https://a.example/${i}`).join('\n');
   const out = applyInlineThreshold('track_changes', { success: true, operation: 'export_history', export: { format: 'csv', csv } },
-    { operation: 'export_history', max_inline_chars: 1000 }, { store, env: {} });
+    { operation: 'export_history', max_inline_chars: 2000 }, { store, env: {} });
   assert.equal(out.result.view_path, 'export.csv');
-  assert.equal(out.result.preview, csv.slice(0, 1000));
+  assert.ok(out.result.preview.length > 0 && csv.startsWith(out.result.preview));
 });
 
 test('readDottedPath reads a key that holds dots', () => {

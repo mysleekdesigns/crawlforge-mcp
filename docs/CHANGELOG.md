@@ -6,6 +6,18 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **A truncated result fits in `max_inline_chars`.** The preview took the whole
+  budget and the kept fields, the hint and `_cost` came on top, so a
+  `scrape_with_actions` chain at `max_inline_chars: 3000` came back as 4,131
+  characters. The response is now measured as it is sent (pretty JSON plus
+  room for `_cost`); when the kept fields do not fit, the largest kept
+  `content` field goes first, then the tool's `keep` fields from the end of its
+  list (`actionResults` loses each action's `result` before it goes), and the
+  last warning names each one with the `json_path` that reads it. The preview
+  gets what is left, stays a prefix of the stored view, and is empty, with the
+  hint saying so, when nothing is left (the hint, the handle and `_cost`
+  already fill `max_inline_chars: 1000`). Whether a result is shaped at all is
+  still decided by the size of its compact JSON.
 - **The server no longer creates `cache/`, `jobs/` and `webhooks/` in the
   folder it is started from.** The batch job store, the webhook queue, the
   disk cache, the sitemap cache and the metrics export defaulted to paths
@@ -41,6 +53,10 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   up to five `actionResults` indexes.
 
 ### Changed
+- **A json-only `scrape_with_actions` result keeps `extracted` inline when it
+  is truncated.** `content.json.finalContent.text` is now its text view, so the
+  preview is page text, not the head of the JSON, and `content.json.extracted`
+  joins the fields kept inline (after `error` and `blocked`).
 - **`type` results report `typedChars` instead of the typed text**, in
   `scrape_with_actions` and `browser_session`, so a password no longer comes
   back in every result or sits in the result store.

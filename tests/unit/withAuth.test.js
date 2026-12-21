@@ -519,12 +519,14 @@ test('withAuth: a scrape result over max_inline_chars comes back as a preview wi
     structuredContent: original,
     content: [{ type: 'text', text: JSON.stringify(original, null, 2) }]
   }));
-  const result = await handler({ url: 'https://example.com/long', max_inline_chars: 1000 });
+  const result = await handler({ url: 'https://example.com/long', max_inline_chars: 2000 });
 
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.truncated, true);
   assert.match(parsed.result_handle, /^res_/);
-  assert.equal(parsed.preview.length, 1000);
+  assert.ok(parsed.preview.length > 0 && original.content.markdown.startsWith(parsed.preview));
+  // Fix plan 6.1: the text sent, `_cost` included, is within max_inline_chars.
+  assert.ok(result.content[0].text.length <= 2000, `${result.content[0].text.length} chars sent`);
   assert.equal('content' in parsed, false, 'the big field is gone from the inline copy');
   assert.equal(parsed._cost.projected, 2, '_cost is injected after shaping');
   assert.equal(result.structuredContent.result_handle, parsed.result_handle, 'structuredContent carries the same shaped object');

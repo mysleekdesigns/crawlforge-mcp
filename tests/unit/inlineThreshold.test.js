@@ -23,7 +23,9 @@ import {
   applyInlineThreshold,
   embeddedDataKeys,
   wholeLinePreview,
-  keepNamedFields
+  keepNamedFields,
+  escapedPrefix,
+  COST_BLOCK_RESERVE
 } from '../../src/server/inlineThreshold.js';
 import { makeWithAuth } from '../../src/server/withAuth.js';
 import authManager from '../../src/core/AuthManager.js';
@@ -37,6 +39,15 @@ after(() => {
 
 const env = {}; // no CRAWLFORGE_MAX_INLINE_CHARS
 const bigMarkdown = '# Title\n\n' + 'lorem ipsum dolor sit amet. '.repeat(400); // ~11k chars
+
+// What withAuth sends for a shaped result: pretty JSON, then the `_cost` block (fix plan 6.1).
+const sentLength = (shaped) => JSON.stringify(shaped, null, 2).length + COST_BLOCK_RESERVE;
+/** A non-empty preview that is a prefix of `full`, in a response within `max`. */
+function assertFits(shaped, full, max) {
+  assert.ok(shaped.preview.length > 0, 'the preview is not empty');
+  assert.ok(full.startsWith(shaped.preview), 'the preview is a prefix of the stored view');
+  assert.ok(sentLength(shaped) <= max, `${sentLength(shaped)} chars sent, over ${max}`);
+}
 
 test('resolveMaxInlineChars: param, then env, then default; small values ignored', () => {
   assert.equal(resolveMaxInlineChars({}, env), DEFAULT_MAX_INLINE_CHARS);
@@ -130,7 +141,7 @@ test('over the threshold, scrape returns a preview + handle and the store holds 
   assert.equal(shaped.truncated, true);
   assert.equal(shaped.view, 'text');
   assert.equal(shaped.view_path, 'content.markdown');
-  assert.equal(shaped.preview, bigMarkdown.slice(0, 2000));
+  assertFits(shaped, bigMarkdown, 2000);
   assert.equal(shaped.total_chars, bigMarkdown.length);
   assert.match(shaped.result_handle, /^res_/);
   assert.match(shaped.expires_at, /^\d{4}-\d{2}-\d{2}T/);
@@ -149,7 +160,7 @@ test('over the threshold, scrape returns a preview + handle and the store holds 
   assert.equal(shaped.warnings[0], 'links: none found');
   const hint = shaped.warnings[1];
   assert.match(hint, /over the inline limit of 2000/);
-  assert.match(hint, /first 2000 chars of the content\.markdown text/);
+  assert.match(hint, new RegExp(`first ${shaped.preview.length} chars of the content\\.markdown text`));
   assert.match(hint, new RegExp(`${bigMarkdown.length} chars in total`));
   assert.match(hint, /kept for 1 hour under result_handle res_/);
   assert.match(hint, /read_result \(1 credit\)/);
@@ -168,11 +179,13 @@ test('crawl_deep has no text path, so the view is the pretty-printed JSON', () =
   assert.equal(out.stored, true);
   assert.equal(out.result.view, 'json');
   assert.equal(out.result.view_path, null);
-  assert.equal(out.result.preview, JSON.stringify(result, null, 2).slice(0, 1500));
-  assert.equal(out.result.total_chars, JSON.stringify(result, null, 2).length);
+  const full = JSON.stringify(result, null, 2);
+  assertFits(out.result, full, 1500);
+  assert.equal(full[out.result.preview.length], '\n', 'a json view is cut at a line boundary');
+  assert.equal(out.result.total_chars, full.length);
   assert.equal(out.result.pages_crawled, 3);
   assert.equal('results' in out.result, false);
-  assert.match(out.result.warnings[0], /first 1500 chars of the pretty-printed JSON/);
+  assert.match(out.result.warnings[0], new RegExp(`first ${out.result.preview.length} chars of the pretty-printed JSON`));
 });
 
 // Plan Phase 3.1: producthunt.com and zappos.com came back whole and
@@ -320,10 +333,10 @@ test('stealth_mode is shaped only for operation:"scrape"', () => {
 test('fetch_url uses the body as the text view', () => {
   const body = JSON.stringify({ items: Array.from({ length: 200 }, (_, i) => ({ id: i, name: `item ${i}` })) });
   const result = { status: 200, statusText: 'OK', headers: { 'content-type': 'application/json' }, body, contentType: 'application/json', size: body.length, url: 'https://api.example.com/items' };
-  const out = applyInlineThreshold('fetch_url', result, { url: 'https://api.example.com/items', max_inline_chars: 1000 }, { store, env });
+  const out = applyInlineThreshold('fetch_url', result, { url: 'https://api.example.com/items', max_inline_chars: 2000 }, { store, env });
   assert.equal(out.stored, true);
   assert.equal(out.result.view_path, 'body');
-  assert.equal(out.result.preview, body.slice(0, 1000));
+  assertFits(out.result, body, 2000);
   assert.equal(out.result.status, 200);
   // Live sweep 6.9: headers are named in `keep`, so they stay inline.
   assert.deepEqual(out.result.headers, { 'content-type': 'application/json' }, 'headers are kept inline');
@@ -340,7 +353,7 @@ test('highlights, a question answer and json survive markdown truncation', () =>
   const out = applyInlineThreshold('scrape', result, { url: 'https://example.com/nhs', max_inline_chars: 3000 }, { store, env });
   const shaped = out.result;
   assert.equal(shaped.truncated, true);
-  assert.equal(shaped.preview, bigMarkdown.slice(0, 3000));
+  assertFits(shaped, bigMarkdown, 3000);
   assert.deepEqual(shaped.content, { highlights, answer, json: { name: 'x', price: 1 } });
   assert.equal('markdown' in shaped.content, false, 'the text view is previewed, not duplicated');
   assert.match(shaped.warnings.at(-1), /content\.highlights, content\.answer, content\.json kept inline/);
