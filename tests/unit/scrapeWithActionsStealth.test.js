@@ -169,3 +169,34 @@ test('releaseStealthPage survives a page it does not know and a missing stealth 
   assert.equal(pageClosed, true);
   assert.equal(processor.activeContexts.size, 0);
 });
+
+// ── fix plan 5.9: camoufox ignores the viewport ─────────────────────────────
+
+const VIEWPORT_WARNING = /viewportWidth\/viewportHeight were not applied: camoufox/;
+
+test('5.9: a viewport set on a camoufox chain is warned about', async () => {
+  const result = await makeTool({}).execute({
+    url: 'https://example.com/',
+    actions: CLICK,
+    browserOptions: { stealth: true, engine: 'camoufox', viewportWidth: 1024, viewportHeight: 700 }
+  });
+  assert.ok(result.warnings?.some((w) => VIEWPORT_WARNING.test(w)), JSON.stringify(result.warnings));
+  assert.equal(result.metadata.browserOptions.viewportWidth, 1024, 'metadata.browserOptions stays an echo');
+});
+
+test('5.9: no warning on camoufox without a viewport, or on Chromium with one', async () => {
+  const unset = await makeTool({}).execute({
+    url: 'https://example.com/',
+    actions: CLICK,
+    browserOptions: { stealth: true, engine: 'camoufox' }
+  });
+  assert.ok(!(unset.warnings || []).some((w) => VIEWPORT_WARNING.test(w)), JSON.stringify(unset.warnings));
+  assert.equal(unset.metadata.browserOptions.viewportWidth, 1280, 'the default still applies');
+
+  const chromium = await makeTool({}).execute({
+    url: 'https://example.com/',
+    actions: CLICK,
+    browserOptions: { stealth: true, engine: 'chromium', viewportWidth: 1024 }
+  });
+  assert.ok(!(chromium.warnings || []).some((w) => VIEWPORT_WARNING.test(w)), JSON.stringify(chromium.warnings));
+});

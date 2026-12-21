@@ -121,6 +121,17 @@ export const CLASS_HINTS = Object.freeze({
     (tool === 'browser_session'
       ? 'Take another snapshot and act on its refs: navigation invalidates them.'
       : 'Check the selectors against scrape formats:["html"] output, or use extract_structured when the markup varies.'),
+  // A scrape_with_actions selector failure read against the chain (fix plan
+  // 5.7): what happened before the failed action says more than the selector.
+  selector_detached: () =>
+    'The selector matched, but the page re-rendered the element while the action ran - not a missing selector, and not a slow site. ' +
+    'Add a wait for the re-rendered element (or a short duration wait) before the action, then run the chain again.',
+  selector_no_navigation: (tool, { index, type }) =>
+    `The ${type} before the failed action (actionResults[${index}]) did not load a new page (navigated: false), so the selector was looked for on the page it started on. ` +
+    `If that ${type} was meant to open a page or submit a form, it did not: check its selector, or wait for what it should show. A longer timeout will not help.`,
+  selector_moved_away: (tool, { url }) =>
+    `An action moved the page to ${url} (see navigations), and the selector was looked for there, not on the page it was written for. ` +
+    'Write the selector for the page the chain reached, or add a navigate back before the action.',
   // The selector matched, but what it matched cannot take text: a stealth
   // browser would match the same element.
   not_editable: (tool) =>
@@ -128,6 +139,12 @@ export const CLASS_HINTS = Object.freeze({
     (tool === 'browser_session'
       ? 'Take a snapshot and type into a [textbox] or [searchbox] ref, or use click/select.'
       : 'Start the chain with {type:"snapshot"} and type into a [textbox] or [searchbox] ref, or use click/select.'),
+  // The page swapped the ref's element out and nothing took its place (5.6).
+  stale_ref: (tool) =>
+    'The page replaced the element the ref named after the snapshot, so retrying the same ref will not find it. ' +
+    (tool === 'browser_session'
+      ? 'Take a new snapshot and act on its refs, or use a CSS selector.'
+      : 'Put a {type:"snapshot"} action just before the one that uses the ref, or use a CSS selector.'),
   // A server-wide switch, not a page problem: every retry is refused the same way.
   js_disabled: () =>
     'executeJavaScript is turned off on this server and refused on every call - do not retry it. ' +
@@ -198,6 +215,38 @@ export function classifyChainFailure(parsed, params = {}) {
   return null;
 }
 
+// ActionExecutor's DETACHED_MARKER, which actionErrorMessage appends (fix plan 1.6).
+const DETACHED = /the element was detached from the DOM: the page re-rendered it/;
+
+/**
+ * A scrape_with_actions selector failure, read against the chain (fix plan
+ * 5.7): the element was re-rendered mid-action; the click or press before the
+ * failed action loaded no page; or an action moved the page away from where
+ * the chain began (`navigate` entries do not count: the caller moved it on
+ * purpose). Null when none applies, and the plain selector hint stands.
+ *
+ * @returns {{ cls: 'selector_detached'|'selector_no_navigation'|'selector_moved_away', params: object } | null}
+ */
+export function refineSelectorFailure(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const results = Array.isArray(parsed.actionResults) ? parsed.actionResults : [];
+  const failedIndex = results.findLastIndex((r) => r?.success === false);
+  const errors = [parsed.error, results[failedIndex]?.error].filter((e) => typeof e === 'string');
+  if (errors.some((e) => DETACHED.test(e))) return { cls: 'selector_detached', params: {} };
+  for (let i = failedIndex - 1; i >= 0; i--) {
+    const r = results[i];
+    if (r?.type !== 'click' && r?.type !== 'press') continue;
+    if (r.navigated === false) return { cls: 'selector_no_navigation', params: { index: i, type: r.type } };
+    break;
+  }
+  const where = (n) => n?.finalUrl || n?.url;
+  const moves = (Array.isArray(parsed.navigations) ? parsed.navigations : []).filter((n) => n && n.trigger !== 'navigate');
+  if (moves.length > 1 && where(moves.at(-1)) && where(moves.at(-1)) !== where(moves[0])) {
+    return { cls: 'selector_moved_away', params: { url: where(moves.at(-1)) } };
+  }
+  return null;
+}
+
 /**
  * A robots refusal of a move an action made onto an HTTP error page: the last
  * navigation has a `trigger` (an action caused it) and a status of 400 or
@@ -262,6 +311,7 @@ export function classifyError(parsed, text) {
   // extract_with_llm: 'Ollama model "x" is not pulled. Run: "ollama pull x"' - Ollama is up, the model is missing.
   if (/\bOllama model "[^"]*" is not pulled\b/.test(msg)) return { cls: 'model_not_pulled' };
   if (/, not a text field\b/.test(msg)) return { cls: 'not_editable' };
+  if (/named an element the page replaced after the snapshot/.test(msg)) return { cls: 'stale_ref' };
   // Before timeout and selector: the refusal can sit beside a failed wait.
   if (/JavaScript execution is disabled/.test(msg)) return { cls: 'js_disabled' };
   const timedOut = /\btime[ds]? ?out\b|\bTimeout \d+ ?ms exceeded|\bETIMEDOUT\b|aborted due to timeout/i.test(msg);
@@ -289,6 +339,10 @@ function hintFor(toolName, parsed, text, params) {
   if (toolName === 'scrape_with_actions' && !CHAIN_FAILURE_YIELDS_TO.has(c?.cls)) {
     const chain = classifyChainFailure(parsed, params);
     if (chain) return CLASS_HINTS[chain.cls](toolName, chain.params);
+  }
+  if (toolName === 'scrape_with_actions' && c?.cls === 'selector') {
+    const refined = refineSelectorFailure(parsed);
+    if (refined) return CLASS_HINTS[refined.cls](toolName, refined.params);
   }
   return c ? CLASS_HINTS[c.cls](toolName, c.params) : FALLBACK_HINTS[toolName];
 }

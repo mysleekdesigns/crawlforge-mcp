@@ -269,6 +269,17 @@ describe('error-class hints', () => {
     assert.equal(hintOf('browser_session', textError(err)), CLASS_HINTS.not_editable('browser_session'));
   });
 
+  test('a ref the page replaced is a stale_ref class with the re-snapshot fix (fix plan 5.6)', () => {
+    const err = 'Action failed: Element ref @e4 named an element the page replaced after the snapshot; take a new snapshot, or use a CSS selector.';
+    const chain = hintOf('scrape_with_actions', textError(JSON.stringify({ success: false, error: err })));
+    assert.equal(chain, CLASS_HINTS.stale_ref('scrape_with_actions'));
+    assert.match(chain, /\{type:"snapshot"\} action just before/);
+    assert.doesNotMatch(chain, /stealth_mode|longer timeout/);
+    const session = hintOf('browser_session', textError(err));
+    assert.equal(session, CLASS_HINTS.stale_ref('browser_session'));
+    assert.match(session, /Take a new snapshot/);
+  });
+
   test('the disabled executeJavaScript says do not retry, on both browser tools (fix plan 1.7)', () => {
     const msg = 'JavaScript execution is disabled for security reasons. Set ALLOW_JAVASCRIPT_EXECUTION=true to enable.';
     for (const tool of ['scrape_with_actions', 'browser_session']) {
@@ -436,6 +447,54 @@ describe('scrape_with_actions wall and HTTP-error hints', () => {
   test('a selector miss on a 200 page keeps the selector hint', () => {
     const hint = chainFailure({ error: WAIT_ERROR, httpStatus: 200, navigations: [{ httpStatus: 200 }] }, {});
     assert.equal(hint, CLASS_HINTS.selector('scrape_with_actions'));
+  });
+
+  // ── fix plan 5.7: the selector hint reads the chain ──
+  const START = 'https://example.com/login';
+  const nav = (url, extra = {}) => ({ url, finalUrl: url, httpStatus: 200, ...extra });
+
+  test('5.7 detached: the element was re-rendered mid-action', () => {
+    const error = 'click on "#save": locator.click: Timeout 5000ms exceeded. (the element was detached from the DOM: the page re-rendered it)';
+    const hint = chainFailure({ error, navigations: [nav(START)],
+      actionResults: [{ type: 'click', success: false, error }] }, {});
+    assert.equal(hint, CLASS_HINTS.selector_detached('scrape_with_actions'));
+    assert.match(hint, /re-rendered the element/);
+  });
+
+  test('5.7 no_navigation: the click before the failed wait loaded no page', () => {
+    const hint = chainFailure({ error: WAIT_ERROR, navigations: [nav(START)], actionResults: [
+      { type: 'type', success: true }, { type: 'click', success: true, navigated: false }, { type: 'wait', success: false, error: WAIT_ERROR }
+    ] }, {});
+    assert.equal(hint, CLASS_HINTS.selector_no_navigation('scrape_with_actions', { index: 1, type: 'click' }));
+    assert.match(hint, /actionResults\[1\]/);
+  });
+
+  test('5.7 a click that reloaded the same URL (navigated: true) is not no_navigation', () => {
+    const hint = chainFailure({ error: WAIT_ERROR, navigations: [nav(START), nav(START, { trigger: 'click' })], actionResults: [
+      { type: 'click', success: true, navigated: true }, { type: 'wait', success: false, error: WAIT_ERROR }
+    ] }, {});
+    assert.equal(hint, CLASS_HINTS.selector('scrape_with_actions'));
+  });
+
+  test('5.7 moved_away: an action moved the page somewhere else', () => {
+    const hint = chainFailure({ error: WAIT_ERROR,
+      navigations: [nav(START), nav('https://example.com/account', { trigger: 'click' })],
+      actionResults: [{ type: 'click', success: true, navigated: true }, { type: 'wait', success: false, error: WAIT_ERROR }] }, {});
+    assert.equal(hint, CLASS_HINTS.selector_moved_away('scrape_with_actions', { url: 'https://example.com/account' }));
+  });
+
+  test('5.7 a navigate action is not moved_away', () => {
+    const hint = chainFailure({ error: WAIT_ERROR,
+      navigations: [nav(START), nav('https://example.com/other', { trigger: 'navigate' })],
+      actionResults: [{ type: 'navigate', success: true }, { type: 'wait', success: false, error: WAIT_ERROR }] }, {});
+    assert.equal(hint, CLASS_HINTS.selector('scrape_with_actions'));
+  });
+
+  test('5.7 a wall still beats a refined selector class', () => {
+    const hint = chainFailure({ error: WAIT_ERROR, httpStatus: 403, blocked: { vendor: 'datadome' },
+      navigations: [nav(START), nav('https://example.com/x', { trigger: 'click' })],
+      actionResults: [{ type: 'click', success: true, navigated: true }, { type: 'wait', success: false, error: WAIT_ERROR }] }, {});
+    assert.match(hint, /datadome bot wall/);
   });
 
   test('scrape is unchanged by a blocked body', () => {

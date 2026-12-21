@@ -564,8 +564,9 @@ export class BrowserSessionTool {
     let text = extracted.content?.text || '';
     if (!params.onlyMainContent) {
       const $ = load(html);
-      $('script, style, noscript, template').remove();
-      text = $('body').text().replace(/\s+/g, ' ').trim();
+      $('script, style, noscript, template, noframes').remove();
+      // A frame page has a <frameset> where the body would be.
+      text = $('body, frameset').first().text().replace(/\s+/g, ' ').trim();
     }
 
     const content = {};

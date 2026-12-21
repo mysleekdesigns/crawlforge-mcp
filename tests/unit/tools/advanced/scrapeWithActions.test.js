@@ -88,7 +88,7 @@ describe('scrapeWithActions tool (real module)', () => {
     assert.deepEqual(extracted.deleteButtons, ['Delete', 'Delete']);
     assert.equal(extracted.heading, 'Add/Remove Elements');
     assert.equal(extracted.missing, null);
-    assert.deepEqual(result.content.json.finalContent.extracted, extracted, 'finalContent carries the same block');
+    assert.equal(result.content.json.finalContent, undefined, 'with selectors the extraction is the answer, once (fix plan 5.5)');
     // Readability reduced this tiny page to its footer; the text format must
     // still show what the actions produced.
     assert.match(result.content.text, /Add Element/);
@@ -105,7 +105,7 @@ describe('scrapeWithActions tool (real module)', () => {
     const result = await tool.execute({ url: 'https://example.com/article', actions: [WAIT_ACTION], formats: ['json', 'text'], captureScreenshots: false });
     assert.equal(result.success, true, result.error);
     assert.equal(result.content.json.extracted, undefined);
-    assert.equal(result.content.json.finalContent.textSource, undefined, 'a page with real main content is not replaced by body text');
+    assert.equal(result.content.json.finalContent.textSource, 'main', 'a page with real main content is not replaced by body text');
     assert.match(result.content.text, /Paragraph 11/);
   });
 

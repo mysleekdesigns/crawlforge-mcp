@@ -9,13 +9,13 @@ import ActionExecutor, { JS_DISABLED_MESSAGE } from '../../core/ActionExecutor.j
 import { assertUrlAllowed } from '../../utils/ssrfGuard.js';
 import { browserPreflightCheck } from '../../utils/robotsGate.js';
 import { load } from 'cheerio';
-import { flattenText } from 'crawlforge-extractors';
+import { flattenText, absoluteUrls } from 'crawlforge-extractors';
 
 // Import existing tool for content extraction
 import ExtractContentTool from '../extract/extractContent.js';
 import { stealthDocumentVerdict } from '../../utils/stealthVerdict.js';
 import { elementText } from '../../utils/elementText.js';
-import { parseSelectorSpec } from '../basic/scrapeStructured.js';
+import { parseFieldSpec } from '../basic/scrapeStructured.js';
 import { pageTitle } from '../../utils/pageTitle.js';
 import { htmlToMarkdown } from '../../utils/htmlToMarkdown.js';
 import { resolveStealthEngine, redactProxyEntry, assertProxyEngineAllowed } from '../../core/StealthBrowserManager.js';
@@ -233,7 +233,12 @@ const ScrapeWithActionsSchema = z.object({
 
   // Content extraction options
   extractionOptions: z.object({
-    selectors: z.record(z.string()).optional(),
+    // A field is "css", "css@attr" or {selector, multiple: true} (always an
+    // array), as in scrape_structured (fix plan 5.4).
+    selectors: z.record(z.union([
+      z.string(),
+      z.object({ selector: z.string(), multiple: z.boolean().optional() })
+    ])).optional(),
     includeMetadata: z.boolean().default(true),
     includeLinks: z.boolean().default(true),
     includeImages: z.boolean().default(true)
@@ -297,6 +302,17 @@ function syncFormState($, controls, formValues) {
       });
     }
   });
+}
+
+/**
+ * A captured page's text from its HTML (`script`, `style` and the never
+ * rendered elements already removed), rooted at `<body>`, or at
+ * `<frameset>` on a frame page, which has no body.
+ * @param {import('cheerio').CheerioAPI} $
+ * @returns {string}
+ */
+function bodyFlatText($) {
+  return flattenText($, $('body, frameset').first());
 }
 
 export class ScrapeWithActionsTool extends EventEmitter {
@@ -367,6 +383,11 @@ export class ScrapeWithActionsTool extends EventEmitter {
       }
 
       const validated = ScrapeWithActionsSchema.parse(params);
+      // Whether the caller set the viewport, read before the schema filled in
+      // 1280x720: camoufox ignores it, and only a caller who asked is told
+      // (fix plan 5.9).
+      validated.callerSetViewport = ['viewportWidth', 'viewportHeight']
+        .some((key) => params.browserOptions?.[key] !== undefined);
 
       // ── Replay mode — load saved recording and substitute actions ─────────
       if (validated.replayRecording) {
@@ -525,6 +546,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
       assertProxyEngineAllowed(resolved.engine, browserOptions);
       browserOptions.stealthMode = { enabled: true, engine: resolved.engine };
       if (resolved.fallbackWarning) warnings.push(resolved.fallbackWarning);
+      if (resolved.engine === 'camoufox' && params.callerSetViewport) {
+        warnings.push(
+          'browserOptions.viewportWidth/viewportHeight were not applied: camoufox sizes its window from its own ' +
+          'fingerprint. Set browserOptions.engine:"chromium" for a fixed viewport.'
+        );
+      }
     } else if (browserOptions.engine === 'camoufox') {
       // camoufox is the stealth browser's Firefox engine; a non-stealth chain
       // runs on the shared Chromium pool, where there is nothing to switch.
@@ -640,13 +667,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
     // Generate different formats
     const content = this.generateFormats(finalContent, params.formats, {
       actionResults,
-      intermediateStates
+      intermediateStates,
+      extractionOptions: params.extractionOptions,
+      // Which page the content is: "final" after every action, "failure"
+      // where the chain stopped, "none" when no page could be read.
+      contentCapturedAt: !chainResult.finalHtml ? 'none' : chainResult.success ? 'final' : 'failure'
     });
-    // Which page the content is: "final" after every action, "failure" where
-    // the chain stopped, "none" when no page could be read.
-    if (content.json) {
-      content.json.contentCapturedAt = !chainResult.finalHtml ? 'none' : chainResult.success ? 'final' : 'failure';
-    }
 
     const executionTime = Date.now() - sessionContext.startTime;
 
@@ -828,7 +854,10 @@ export class ScrapeWithActionsTool extends EventEmitter {
       });
     }
 
-    let insertIndex = 0;
+    // After the leading waits and before the first other action. Starting at
+    // 0 put the fill first in a chain of waits only, so it ran before the
+    // wait for the form it fills (fix plan 5.8).
+    let insertIndex = actions.length;
     for (let i = 0; i < actions.length; i++) {
       if (actions[i].type !== 'wait') {
         insertIndex = i;
@@ -881,7 +910,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
       try {
         const $ = load(stateData.html);
         // Never rendered as text — the same strip the batch worker does (R15).
-        $('script, style, noscript, template').remove();
+        $('script, style, noscript, template, noframes').remove();
 
         const state = {
           capturePoint: stateData.afterActionIndex + 1,
@@ -892,7 +921,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
         };
 
         if (params.formats.includes('text')) {
-          state.content.text = flattenText($);
+          // The rendered text (hidden nodes left out), else the HTML flattened.
+          state.content.text = stateData.text ?? bodyFlatText($);
         }
 
         if (params.formats.includes('html')) {
@@ -903,7 +933,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
           state.content.json = {
             title: state.title,
             headings: this.extractHeadings($),
-            links: this.extractLinks($)
+            ...(params.extractionOptions?.includeLinks !== false ? { links: this.extractLinks($) } : {})
           };
         }
 
@@ -922,19 +952,15 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
   async extractFinalContent(params, chainResult = null) {
     try {
+      // extractContent's own option names (fix plan 5.2): includeLinks,
+      // includeImages and customSelectors were passed here and dropped by its
+      // schema. Markdown is built below from Readability's article HTML, so
+      // links can be made absolute and images and links left out on request.
+      const wantMarkdown = params.formats?.includes('markdown');
       const options = {
-        includeMetadata: params.extractionOptions?.includeMetadata !== false,
-        includeLinks: params.extractionOptions?.includeLinks !== false,
-        includeImages: params.extractionOptions?.includeImages !== false,
-        customSelectors: params.extractionOptions?.selectors
+        extractMetadata: params.extractionOptions?.includeMetadata !== false,
+        ...(wantMarkdown ? { includeCleanedHTML: true } : {})
       };
-
-      // extractContent only emits content.markdown when explicitly asked; honor
-      // a requested "markdown" format so generateFormats doesn't fall back to a
-      // "Content not available in markdown format" placeholder.
-      if (params.formats?.includes('markdown')) {
-        options.outputFormat = 'markdown';
-      }
 
       // The live page the chain ended on: after its last action, or where it
       // failed (fix plan 4.1). With no page captured there is nothing to
@@ -958,7 +984,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
       if (chainResult?.finalHtml) {
         const $ = load(chainResult.finalHtml);
         // Never rendered as text — the same strip the batch worker does (R15).
-        $('script, style, noscript, template').remove();
+        $('script, style, noscript, template, noframes').remove();
         extractResult.content = extractResult.content || {};
         if (params.extractionOptions?.selectors) {
           extractResult.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, chainResult.finalFormValues);
@@ -973,7 +999,9 @@ export class ScrapeWithActionsTool extends EventEmitter {
         // rather than the boilerplate-removal guess — that read kept all 10
         // of quotes.toscrape.com's quotes where this text lost 3 (2026-10-20).
         const readable = extractResult.content.text || '';
-        const bodyText = flattenText($);
+        // The rendered text, as the page showed it: a hidden "Loading..." is
+        // not in it (fix plan 5.1). The flattened HTML when it could not be read.
+        const bodyText = chainResult.finalText ?? bodyFlatText($);
         const notMainContent = extractResult.extractionMethod && extractResult.extractionMethod !== 'readability';
         if ((readable.length < 300 || notMainContent) && bodyText.length > readable.length) {
           extractResult.content.text = bodyText;
@@ -981,19 +1009,24 @@ export class ScrapeWithActionsTool extends EventEmitter {
         }
       }
 
+      // Markdown from the same source as the text: Readability's article
+      // when it was the main content, otherwise the whole post-action page.
       // extractContent hands back text alone when Readability finds no
-      // article. support.southwest.com's help centre is a JS shell: after an
-      // 8 s wait the body text was there, `html` came back empty and
-      // `markdown` was the "Content not available" placeholder, reported as
-      // success (R20, 2026-09-07). The post-action DOM is in hand, so serve
-      // the requested formats from it instead of a placeholder.
+      // article, and support.southwest.com's JS-shell help centre came back
+      // as the "Content not available" placeholder, reported as success (R20,
+      // 2026-09-07).
       if (chainResult?.finalHtml) {
         extractResult.content = extractResult.content || {};
-        if (params.formats?.includes('markdown') && !extractResult.content.markdown) {
-          const bodyMarkdown = htmlToMarkdown(chainResult.finalHtml);
-          if (bodyMarkdown) {
-            extractResult.content.markdown = bodyMarkdown;
-            extractResult.content.markdownSource = 'body';
+        const { cleanedHTML } = extractResult.content;
+        delete extractResult.content.cleanedHTML;
+        if (wantMarkdown) {
+          const fromArticle = cleanedHTML && extractResult.extractionMethod === 'readability' &&
+            extractResult.content.textSource !== 'body';
+          const markdown = this.pageMarkdown(fromArticle ? cleanedHTML : chainResult.finalHtml,
+            chainResult.finalUrl || params.url, params.extractionOptions);
+          if (markdown) {
+            extractResult.content.markdown = markdown;
+            if (!fromArticle) extractResult.content.markdownSource = 'body';
           }
         }
         if (params.formats?.includes('html') && !extractResult.content.html) {
@@ -1013,14 +1046,40 @@ export class ScrapeWithActionsTool extends EventEmitter {
     }
   }
 
+  /**
+   * Markdown of a captured page or article: links and image sources made
+   * absolute against the page URL, images dropped when `includeImages` is
+   * false and links unwrapped to their text when `includeLinks` is false.
+   * @param {string} html
+   * @param {string} pageUrl
+   * @param {{ includeImages?: boolean, includeLinks?: boolean }} [extractionOptions]
+   * @returns {string}
+   */
+  pageMarkdown(html, pageUrl, extractionOptions = {}) {
+    const $ = load(html);
+    absoluteUrls($, pageUrl);
+    if (extractionOptions.includeImages === false) $('img, picture').remove();
+    if (extractionOptions.includeLinks === false) {
+      $('a').each((_, el) => { $(el).replaceWith($(el).contents()); });
+    }
+    return htmlToMarkdown($.html());
+  }
+
   generateFormats(finalContent, formats, additionalData) {
     const content = {};
 
     if (formats.includes('json')) {
+      // One shape (fix plan 5.5, OD3): each value once. `extracted` lives here
+      // only (it was also inside finalContent), and finalContent carries the
+      // text alone, never the markdown or html the other formats return; with
+      // selectors the extraction is the answer, and the text is left out.
+      const page = finalContent.content || {};
+      const options = additionalData.extractionOptions || {};
       content.json = {
-        finalContent: finalContent.content || {},
-        ...(finalContent.content?.extracted ? { extracted: finalContent.content.extracted } : {}),
-        metadata: finalContent.metadata || {},
+        title: finalContent.title ?? null,
+        ...(options.selectors && page.extracted ? { extracted: page.extracted } : {}),
+        ...(options.includeMetadata !== false ? { metadata: finalContent.metadata || {} } : {}),
+        contentCapturedAt: additionalData.contentCapturedAt,
         actionSummary: {
           totalActions: additionalData.actionResults.length,
           successfulActions: additionalData.actionResults.filter(r => r.success).length,
@@ -1031,7 +1090,10 @@ export class ScrapeWithActionsTool extends EventEmitter {
             description: r.description,
             executionTime: r.executionTime
           }))
-        }
+        },
+        ...(options.selectors ? {} : {
+          finalContent: { text: page.text || '', textSource: page.textSource || 'main' }
+        })
       };
     }
 
@@ -1082,7 +1144,9 @@ export class ScrapeWithActionsTool extends EventEmitter {
   /**
    * Run `extractionOptions.selectors` over a captured page. A selector may end
    * in `@attr` to read that attribute instead of the text, as in
-   * scrape_structured. `@value` on an input, textarea or select reads what the
+   * scrape_structured; `{selector, multiple: true}` always gives an array
+   * (`[]` for no match), where a bare selector gives null, one value or an
+   * array by how many elements matched. `@value` on an input, textarea or select reads what the
    * control holds now — typed or selected — from `formValues` (captured from
    * the live page, in document order); every other `@attr` reads the
    * attribute as the page's HTML has it. Checkbox, radio and option state
@@ -1104,15 +1168,17 @@ export class ScrapeWithActionsTool extends EventEmitter {
       return $(el).attr(attribute) ?? null;
     };
 
-    for (const [key, raw] of Object.entries(selectors)) {
-      const { selector, attribute } = parseSelectorSpec(raw);
+    for (const [key, field] of Object.entries(selectors)) {
+      const { raw, selector, attribute, multiple } = parseFieldSpec(field);
       try {
         const elements = $(selector);
         
         // elementText keeps table structure (one line per row, cells joined
         // by " | "); cheerio's .text() ran CoinMarketCap's history table into
         // "DateOpen*HighLowClose**…" (2026-09-04).
-        if (elements.length === 0) {
+        if (multiple) {
+          extracted[key] = elements.toArray().map((el) => read(el, attribute));
+        } else if (elements.length === 0) {
           extracted[key] = null;
         } else if (elements.length === 1) {
           extracted[key] = read(elements.get(0), attribute);

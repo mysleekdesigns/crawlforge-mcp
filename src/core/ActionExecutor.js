@@ -9,7 +9,7 @@ import { EventEmitter } from 'events';
 import { createHash } from 'node:crypto';
 import { assertUrlAllowed, assertNavigationAllowed } from '../utils/ssrfGuard.js';
 import { browserPreflight, redirectGate, pageMoveGate, gateRefusalCode, paceBrowserAction } from '../utils/robotsGate.js';
-import { isRef, resolveRef, reresolveRef, captureSnapshot } from './browser/snapshot.js';
+import { isRef, resolveRef, reresolveRef, replacedRefError, captureSnapshot, StaleRefError } from './browser/snapshot.js';
 import { settlePage } from './browser/settle.js';
 import { handleConsent } from './browser/consent.js';
 import { stealthDocumentVerdict } from '../utils/stealthVerdict.js';
@@ -32,6 +32,9 @@ const JS_EXECUTION_TIMEOUT_MS = parseInt(process.env.JS_EXECUTION_TIMEOUT_MS || 
 // that race — Playwright's error names the selector and the state it waited
 // for, the backstop can only say "timed out".
 const ACTION_TIMEOUT_GRACE_MS = 2000;
+
+// How long an action waits for the element that replaced its ref's (5.6).
+const REF_RERESOLVE_WAIT_MS = 2000;
 
 // Total error-recovery budget per action, shared by every strategy it tries
 // (their delay() pauses included). By the time recovery runs the action has
@@ -137,6 +140,27 @@ async function readFormValues(page) {
     ));
   } catch (_) {
     return [];
+  }
+}
+
+/**
+ * The page's rendered text: `document.body.innerText`, read by the server
+ * (not a caller script, so ALLOW_JAVASCRIPT_EXECUTION does not apply). Hidden
+ * nodes, `<template>`, `<noscript>` and `<noframes>` are left out, which the
+ * serialized HTML cannot tell apart: the-internet's dynamic_loading/2 text
+ * read "Loading..." after the content had loaded (live test 2026-12-21).
+ * One line per rendered line, spaces collapsed, blank lines dropped, as
+ * flattenText gives it.
+ * @param {Page} page - Playwright page
+ * @returns {Promise<string|null>} null when the page cannot answer
+ */
+async function readRenderedText(page) {
+  try {
+    const raw = await page.evaluate(() => (document.body ? document.body.innerText : ''));
+    if (typeof raw !== 'string') return null;
+    return raw.split('\n').map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+  } catch (_) {
+    return null;
   }
 }
 
@@ -501,6 +525,7 @@ export class ActionExecutor extends EventEmitter {
           executionContext.finalHtml = finalState.html;
           executionContext.finalUrl = finalState.url;
           executionContext.finalFormValues = finalState.formValues;
+          executionContext.finalText = finalState.text;
         }
 
         // A read the server itself asks for (the branding format's computed
@@ -538,6 +563,7 @@ export class ActionExecutor extends EventEmitter {
               executionContext.finalHtml = failState.html;
               executionContext.finalUrl = failState.url;
               executionContext.finalFormValues = failState.formValues;
+              executionContext.finalText = failState.text;
             }
           } catch (captureErr) {
             this.log('warn', 'Failed to capture the page at failure: ' + captureErr.message);
@@ -605,6 +631,7 @@ export class ActionExecutor extends EventEmitter {
           page: undefined, // Don't store page in history
           finalHtml: undefined,
           finalFormValues: undefined, // what was typed, passwords included
+          finalText: undefined,
           screenshots: undefined,
           screenshotCount: executionContext.screenshots.length,
           capturedStates: undefined,
@@ -632,6 +659,7 @@ export class ActionExecutor extends EventEmitter {
         finalUrl: executionContext.finalUrl || url,
         finalHtml: executionContext.finalHtml,
         finalFormValues: executionContext.finalFormValues || [],
+        finalText: executionContext.finalText ?? null,
         navigationStatus: executionContext.page?.__crawlforgeNavigation?.status ?? null,
         navigations: executionContext.navigations || [],
         consent: executionContext.consent,
@@ -665,6 +693,7 @@ export class ActionExecutor extends EventEmitter {
         finalUrl: executionContext?.finalUrl,
         finalHtml: executionContext?.finalHtml,
         finalFormValues: executionContext?.finalFormValues || [],
+        finalText: executionContext?.finalText ?? null,
         navigationStatus: executionContext?.page?.__crawlforgeNavigation?.status ?? null,
         consent: executionContext?.consent,
         gateWarnings: chainGateWarnings(executionContext),
@@ -768,6 +797,7 @@ export class ActionExecutor extends EventEmitter {
                 url: captured.url,
                 html: captured.html,
                 formValues: captured.formValues,
+                text: captured.text,
                 timestamp: Date.now()
               });
             }
@@ -970,18 +1000,24 @@ export class ActionExecutor extends EventEmitter {
 
   /**
    * The page's URL and HTML, read natively (no caller-supplied JS, so it
-   * works regardless of ALLOW_JAVASCRIPT_EXECUTION), and the live value of
-   * each form control. A page that cannot be read yields null and a warning;
-   * a page the gate refuses throws.
+   * works regardless of ALLOW_JAVASCRIPT_EXECUTION), the live value of each
+   * form control and the rendered text (null when the page will not run the
+   * read; the caller then flattens the HTML). A page that cannot be read
+   * yields null and a warning; a page the gate refuses throws.
    * @param {Page} page - Playwright page
    * @param {Object} [browserOptions] - Browser options (`respectRobots` override)
    * @param {string} what - names the capture in the warning
-   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}> }|null>}
+   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}>, text: string|null }|null>}
    */
   async captureState(page, browserOptions, what) {
     return await this.readGated(page, browserOptions, async () => {
       try {
-        return { html: await page.content(), url: page.url(), formValues: await readFormValues(page) };
+        return {
+          html: await page.content(),
+          url: page.url(),
+          formValues: await readFormValues(page),
+          text: await readRenderedText(page)
+        };
       } catch (captureErr) {
         this.log('warn', 'Failed to capture ' + what + ': ' + captureErr.message);
         return null;
@@ -1115,7 +1151,7 @@ export class ActionExecutor extends EventEmitter {
       // "Action timeout".
       const backstopMs = timeout + ACTION_TIMEOUT_GRACE_MS;
       let backstopTimer;
-      const executionPromise = this.executeActionWithRefRetry(page, action, executionContext);
+      const executionPromise = this.executeActionWithRefRetry(page, action, executionContext, timeout);
       const timeoutPromise = new Promise((_, reject) => {
         backstopTimer = setTimeout(
           () => reject(new Error(
@@ -1296,37 +1332,42 @@ export class ActionExecutor extends EventEmitter {
 
   /**
    * Run the action; if its ref names an element the page has since replaced,
-   * re-find the element by the ref's role and name once and run it again.
+   * re-find the element by the ref's name and role first (fix plan 5.6).
    *
-   * Checked up front as well as on the error, because a detached ref does not
-   * always fail fast: Playwright reports "Element is not attached to the DOM"
-   * when the swap lands mid-action, but waits out the whole action timeout for
-   * a ref that was already detached when the action began.
+   * Only before acting: an action that has waited out its timeout is never
+   * run again, because the backstop (timeout + 2000 ms) would fire while the
+   * second run went on detached. The re-find waits at most 2 s, out of the
+   * action's own time. A ref whose element is gone, before or after the
+   * action, and that no single element replaced, fails with the stale-ref
+   * error rather than a selector timeout.
    * @param {Page} page - Playwright page
    * @param {Object} action - Action configuration
    * @param {Object} [executionContext] - Execution context
+   * @param {number} [timeout] - The action's deadline in ms
    * @returns {Promise<any>} Action result
    */
-  async executeActionWithRefRetry(page, action, executionContext) {
+  async executeActionWithRefRetry(page, action, executionContext, timeout = this.actionTimeout(action)) {
     const ref = [action.selector, action.toElement].find(isRef);
-    let reresolved = false;
-    if (ref) {
-      let matches = 1;
+    const gone = async () => {
       try {
-        matches = await this.elementLocator(page, ref).count();
+        return (await this.elementLocator(page, ref).count()) === 0;
       } catch (_) {
-        // A stale or unknown ref: the action itself reports it.
+        return false; // a stale or unknown ref: the action itself reports it
       }
-      if (matches === 0) reresolved = await reresolveRef(page, ref);
+    };
+    let toRun = action;
+    if (ref && await gone()) {
+      const startedAt = Date.now();
+      if (!(await reresolveRef(page, ref, { waitMs: Math.min(REF_RERESOLVE_WAIT_MS, Math.max(0, timeout - 1)) }))) {
+        throw replacedRefError(ref);
+      }
+      toRun = { ...action, timeout: Math.max(1, timeout - (Date.now() - startedAt)) };
     }
     try {
-      return await this.executeActionByType(page, action, executionContext);
+      return await this.executeActionByType(page, toRun, executionContext);
     } catch (error) {
-      if (!ref || reresolved || !/not attached to the DOM/i.test(error?.message) ||
-          !(await reresolveRef(page, ref))) {
-        throw error;
-      }
-      return await this.executeActionByType(page, action, executionContext);
+      if (ref && !(error instanceof StaleRefError) && await gone()) throw replacedRefError(ref);
+      throw error;
     }
   }
 

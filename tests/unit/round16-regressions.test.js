@@ -188,7 +188,7 @@ describe('G1: a thin Readability article is not the main content', () => {
 
   test('scrape and extract_content both consult the check', () => {
     assert.match(read('src/tools/scrape/unifiedScrape.js'), /isThinMainContent\(main\.html, html\)/);
-    assert.match(read('src/tools/extract/extractContent.js'), /isThinMainContent\(processingResult\.readability\.content, html\)/);
+    assert.match(read('src/tools/extract/extractContent.js'), /isThinMainContent\(processingResult\.readability\.content, textHtml\)/);
   });
 });
 

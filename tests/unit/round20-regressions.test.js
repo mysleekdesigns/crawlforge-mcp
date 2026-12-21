@@ -164,8 +164,10 @@ describe('D3: scrape_with_actions never returns the markdown placeholder for a p
     assert.match(result.content.text, /track my bag/);
   });
 
+  // Fix plan 5.2: the markdown is built from Readability's article HTML (so
+  // links can be made absolute), not taken from extract_content ready-made.
   test('markdown Readability produced is kept as is', async () => {
-    const result = await tool({ success: true, content: { text: 'article text', markdown: '# From Readability', html: '<p>kept</p>' }, metadata: {} })
+    const result = await tool({ success: true, extractionMethod: 'readability', content: { text: 'article text '.repeat(30), cleanedHTML: '<h1>From Readability</h1>', html: '<p>kept</p>' }, metadata: {} })
       .execute({ url: 'https://example.com/', actions: [{ type: 'wait', duration: 1 }], formats: ['markdown', 'html'], captureScreenshots: false });
     assert.equal(result.content.markdown, '# From Readability');
     assert.equal(result.content.html, '<p>kept</p>');

@@ -209,7 +209,11 @@ describe('browser_session', { skip: !hasChromium && 'Chromium not installed' }, 
     }
   });
 
-  test('3.2: a ref detached mid-action ("not attached to the DOM") is re-resolved and the action run again', async () => {
+  // Fix plan 5.6: an action that failed is never run again (the backstop
+  // would fire while a second run went on detached); the mid-action failure
+  // came from the stealth simulator that 1.1 scoped. The ref's element being
+  // gone is named, with the re-snapshot fix.
+  test('3.2/5.6: a ref detached mid-action fails once, as a stale ref, and is not run again', async () => {
     const { sessionId } = await call('open', { url: `${base}/swap` });
     const original = executor.executeActionByType;
     try {
@@ -230,10 +234,9 @@ describe('browser_session', { skip: !hasChromium && 'Chromium not installed' }, 
         session_id: sessionId,
         actions: [{ type: 'type', selector: '@e1', text: 'hello', retries: 0 }]
       });
-      assert.equal(acted.success, true, acted.error);
-      assert.equal(attempts, 2, 'run once more, not more');
-      const read = await call('read', { session_id: sessionId, formats: ['text'] });
-      assert.match(read.content.text, /typed:hello/);
+      assert.equal(acted.success, false);
+      assert.equal(attempts, 1, 'not run again');
+      assert.match(acted.error, /named an element the page replaced after the snapshot; take a new snapshot, or use a CSS selector/);
     } finally {
       executor.executeActionByType = original;
       await call('close', { session_id: sessionId });
@@ -250,6 +253,7 @@ describe('browser_session', { skip: !hasChromium && 'Chromium not installed' }, 
         actions: [{ type: 'type', selector: '@e1', text: 'hello', retries: 0, timeout: 2000 }]
       });
       assert.equal(acted.success, false, 'two candidates: no guess');
+      assert.match(acted.error, /named an element the page replaced after the snapshot/);
     } finally {
       await call('close', { session_id: sessionId });
     }

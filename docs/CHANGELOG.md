@@ -90,6 +90,51 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   `browserOptions.timeout` is warned about; `attempts[]` agrees with a failing
   verdict (`blocked` on the last attempt); each failed attempt carries
   `failedAction: {index, type, error}`.
+- **`scrape_with_actions` text is the rendered text** (`innerText` read from
+  the live page): a hidden spinner's "Loading..." is no longer in it. The
+  flattened HTML is the fallback when the page will not answer.
+  `extractionOptions.selectors` still read the whole DOM, hidden nodes
+  included, light DOM only.
+- **`extract_content` (and every tool that runs it: `scrape_with_actions`,
+  `browser_session` read, `deep_research` and others) leaves out `<template>`,
+  `<noscript>` and `<noframes>`** before main-content extraction and in the
+  fallback text, so a template's `<style>` no longer reads as
+  "p { color: white; ...". A frame page's text is read from its `<frameset>`.
+- **`scrape_with_actions` `extractionOptions.includeImages`, `includeLinks`
+  and `includeMetadata` take effect** (they were dropped before): images and
+  links are left out of the markdown, `content.json.metadata` and intermediate
+  states' `links` are omitted. Links and image sources in the markdown are now
+  absolute, and the markdown comes from the same source as the text (the
+  article, or the whole page when the text is the whole page).
+- **Page titles are normalised**: inner whitespace collapsed everywhere a
+  title is read (`pageTitle`, metadata, `extract_content`), and an empty title
+  is null; so is a whitespace-only meta description. `track_changes` baselines never compared titles, so none reports a
+  change from this.
+- **`extractionOptions.selectors` accepts `{selector, multiple: true}`**, as in
+  `scrape_structured`: always an array, `[]` when nothing matches.
+- **One `content.json` shape** in `scrape_with_actions`: `title` (the final
+  page's), `extracted` (with selectors, and only here: the copy inside
+  `finalContent` is gone), `metadata` (unless `includeMetadata: false`),
+  `contentCapturedAt`, `actionSummary`, and `finalContent: {text, textSource}`
+  (`textSource` is `main` or `body`). With selectors there is no
+  `finalContent`; ask for the `text` format for the page text. `finalContent`
+  no longer repeats the markdown, html or `markdownSource`.
+- **A snapshot ref whose element the page replaced is re-found** by its name
+  for up to 2 s before the action (a search box that comes back as a
+  combobox counts as the same field), and an action that timed out is never
+  run a second time. When no single element replaced it, the action fails with
+  "named an element the page replaced after the snapshot" and a `stale_ref`
+  next step, instead of a selector timeout.
+- **A selector failure's `next_step` reads the chain**: the element was
+  re-rendered mid-action, the click or press before it loaded no page
+  (`navigated: false`), or an action moved the page somewhere else. The
+  per-action `timeout` is documented as defaulting to (and capped by)
+  `browserOptions.timeout`.
+- **`formAutoFill` runs after the chain's leading waits** in a chain of waits
+  only too (it ran first, before the wait for its form).
+- **A viewport set on a camoufox chain is warned about**: camoufox sizes its
+  window from its fingerprint. The MCP schema no longer fills in 1280x720
+  before the tool can tell whether the caller set it.
 
 ## [6.25.1] - 2026-11-12
 
