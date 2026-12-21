@@ -14,6 +14,7 @@ import { settlePage } from './browser/settle.js';
 import { handleConsent } from './browser/consent.js';
 import { stealthDocumentVerdict } from '../utils/stealthVerdict.js';
 import { cleanErrorText } from '../server/errorText.js';
+import { FRAME_ELEMENTS } from './browser/frames.js';
 
 // Actions that can make the page send a request (follow a link, submit a form,
 // trigger a load): each waits out the page host's Crawl-delay first.
@@ -162,6 +163,105 @@ async function readRenderedText(page) {
   } catch (_) {
     return null;
   }
+}
+
+// Which frame documents a capture reads (fix plan 7.1): nested at most this
+// deep, at most this many in all, each at most about this large, each read
+// given this long.
+const FRAME_MAX_DEPTH = 3;
+// How much of a JavaScript dialog's message is kept (fix plan 7.2).
+const DIALOG_MESSAGE_CHARS = 500;
+const FRAME_MAX_COUNT = 20;
+const FRAME_MAX_CHARS = 1_000_000;
+const FRAME_READ_MS = 5000;
+// What the whole frame walk may take: a frame that hangs must not cost the
+// capture its main document. Shorter at failure, where the capture is capped.
+const FRAME_WALK_MS = 8000;
+const FRAME_WALK_AT_FAILURE_MS = 1500;
+
+const originOf = (url) => {
+  try {
+    const { protocol, origin } = new URL(url);
+    return /^https?:$/.test(protocol) ? origin : null;
+  } catch (_) {
+    return null;
+  }
+};
+
+/**
+ * The page's same-origin and about:blank/srcdoc frame documents (OD7), read
+ * natively as the main document is, parents before their children and each
+ * level in document order. Cross-origin frames stay out and are not named; a
+ * same-origin frame the gate refuses, one nested too deep, one past the count
+ * or the size limit, or one that could not be read is left out and named in
+ * `leftOut` with the reason. An about:blank or srcdoc frame holds what its
+ * parent wrote, so only a frame with a URL of its own meets the gate.
+ * @param {Page} page - Playwright page
+ * @param {(url: string) => Promise<void>} gateFrame - throws to refuse a frame URL
+ * @param {number} walkMs - what the whole walk may take; frames not reached by then are left out
+ * @returns {Promise<{ frames: Array<Object>, leftOut: Array<{url: string, reason: string}> }>}
+ */
+async function readFrames(page, gateFrame, walkMs) {
+  const frames = [];
+  const leftOut = [];
+  const deadline = Date.now() + walkMs;
+  const budget = () => Math.min(FRAME_READ_MS, deadline - Date.now());
+  const topOrigin = originOf(page.url());
+  const walk = async (parent, parentPath, depth) => {
+    const children = [];
+    for (const child of parent.childFrames()) {
+      const url = child.url();
+      const inherits = /^about:(blank|srcdoc)$/i.test(url);
+      if (!inherits && (topOrigin === null || originOf(url) !== topOrigin)) continue;
+      children.push({ child, url, inherits });
+    }
+    if (!children.length) return;
+    // Where each sits in its parent, read once its parent is known to be read.
+    for (const entry of children) {
+      if (budget() <= 0) continue;
+      try {
+        const element = await withTimeout(entry.child.frameElement(), budget());
+        Object.assign(entry, await withTimeout(element.evaluate((el, query) => {
+          const all = Array.from(el.ownerDocument.querySelectorAll(query));
+          return { slot: all.indexOf(el), slots: all.length };
+        }, FRAME_ELEMENTS), budget()));
+        await element.dispose().catch(() => {});
+      } catch (error) {
+        entry.error = error;
+      }
+    }
+    children.sort((a, b) => (a.slot ?? Infinity) - (b.slot ?? Infinity));
+    for (const { child, url, inherits, slot, slots, error } of children) {
+      const leave = (reason) => leftOut.push({ url, reason });
+      if (budget() <= 0 || (slot === undefined && !error)) { leave('the capture ran out of time to read it'); continue; }
+      if (error) { leave(`it could not be read (${cleanErrorText(error.message).split('\n')[0]})`); continue; }
+      if (depth > FRAME_MAX_DEPTH) { leave(`it is nested more than ${FRAME_MAX_DEPTH} frames deep`); continue; }
+      if (frames.length >= FRAME_MAX_COUNT) { leave(`the page has more than ${FRAME_MAX_COUNT} frames`); continue; }
+      try {
+        if (!inherits) await gateFrame(url);
+      } catch (refusal) {
+        leave(cleanErrorText(refusal.message).split('\n')[0]);
+        continue;
+      }
+      let read;
+      try {
+        read = await withTimeout((async () => ({
+          html: await child.content(),
+          text: await readRenderedText(child),
+          formValues: await readFormValues(child)
+        }))(), budget());
+      } catch (readError) {
+        leave(`it could not be read (${cleanErrorText(readError.message).split('\n')[0]})`);
+        continue;
+      }
+      if (read.html.length > FRAME_MAX_CHARS) { leave(`its document is over ${FRAME_MAX_CHARS} characters`); continue; }
+      const path = [...parentPath, slot];
+      frames.push({ path, slot, slots, url, ...read });
+      await walk(child, path, depth + 1);
+    }
+  };
+  await walk(page.mainFrame(), [], 1);
+  return { frames, leftOut };
 }
 
 /** `type` on an element that cannot take text (a heading, a link, a disabled or read-only field). */
@@ -504,7 +604,9 @@ export class ActionExecutor extends EventEmitter {
         // the navigation, outside browserOptions.timeout.
         executionContext.navigations = [{
           ...await this.checkNavigation(page, url, browserOptions),
-          ms: Date.now() - loadStartedAt
+          ms: Date.now() - loadStartedAt,
+          // Dialogs the page raised while it loaded (fix plan 7.2).
+          ...(page.__crawlforgeDialogs?.length ? { dialogs: [...page.__crawlforgeDialogs] } : {})
         }];
 
         // A wall or an HTTP error on the initial load: the actions were written
@@ -526,6 +628,8 @@ export class ActionExecutor extends EventEmitter {
           executionContext.finalUrl = finalState.url;
           executionContext.finalFormValues = finalState.formValues;
           executionContext.finalText = finalState.text;
+          executionContext.finalFrames = finalState.frames;
+          executionContext.finalFramesLeftOut = finalState.framesLeftOut;
         }
 
         // A read the server itself asks for (the branding format's computed
@@ -556,7 +660,7 @@ export class ActionExecutor extends EventEmitter {
         if (page && !gateRefusalCode(error)) {
           try {
             const failState = await withTimeout(
-              this.captureState(page, browserOptions, 'page content at failure'),
+              this.captureState(page, browserOptions, 'page content at failure', { frameWalkMs: FRAME_WALK_AT_FAILURE_MS }),
               FAILURE_CAPTURE_TIMEOUT_MS
             );
             if (failState) {
@@ -564,6 +668,8 @@ export class ActionExecutor extends EventEmitter {
               executionContext.finalUrl = failState.url;
               executionContext.finalFormValues = failState.formValues;
               executionContext.finalText = failState.text;
+              executionContext.finalFrames = failState.frames;
+              executionContext.finalFramesLeftOut = failState.framesLeftOut;
             }
           } catch (captureErr) {
             this.log('warn', 'Failed to capture the page at failure: ' + captureErr.message);
@@ -632,6 +738,7 @@ export class ActionExecutor extends EventEmitter {
           finalHtml: undefined,
           finalFormValues: undefined, // what was typed, passwords included
           finalText: undefined,
+          finalFrames: undefined, // frame documents, typed values included
           screenshots: undefined,
           screenshotCount: executionContext.screenshots.length,
           capturedStates: undefined,
@@ -660,6 +767,8 @@ export class ActionExecutor extends EventEmitter {
         finalHtml: executionContext.finalHtml,
         finalFormValues: executionContext.finalFormValues || [],
         finalText: executionContext.finalText ?? null,
+        finalFrames: executionContext.finalFrames || [],
+        finalFramesLeftOut: executionContext.finalFramesLeftOut || [],
         navigationStatus: executionContext.page?.__crawlforgeNavigation?.status ?? null,
         navigations: executionContext.navigations || [],
         consent: executionContext.consent,
@@ -694,6 +803,8 @@ export class ActionExecutor extends EventEmitter {
         finalHtml: executionContext?.finalHtml,
         finalFormValues: executionContext?.finalFormValues || [],
         finalText: executionContext?.finalText ?? null,
+        finalFrames: executionContext?.finalFrames || [],
+        finalFramesLeftOut: executionContext?.finalFramesLeftOut || [],
         navigationStatus: executionContext?.page?.__crawlforgeNavigation?.status ?? null,
         consent: executionContext?.consent,
         gateWarnings: chainGateWarnings(executionContext),
@@ -798,6 +909,7 @@ export class ActionExecutor extends EventEmitter {
                 html: captured.html,
                 formValues: captured.formValues,
                 text: captured.text,
+                frames: captured.frames,
                 timestamp: Date.now()
               });
             }
@@ -1007,17 +1119,33 @@ export class ActionExecutor extends EventEmitter {
    * @param {Page} page - Playwright page
    * @param {Object} [browserOptions] - Browser options (`respectRobots` override)
    * @param {string} what - names the capture in the warning
-   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}>, text: string|null }|null>}
+   * @param {{ frameWalkMs?: number }} [options] - what reading the frame documents may take
+   * Same-origin and about:blank frame documents come beside it (fix plan
+   * 7.1), each URL held to the page-move gate as a request already made.
+   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}>, text: string|null, frames: Array<Object>, framesLeftOut: Array<{url: string, reason: string}> }|null>}
    */
-  async captureState(page, browserOptions, what) {
+  async captureState(page, browserOptions, what, { frameWalkMs = FRAME_WALK_MS } = {}) {
     return await this.readGated(page, browserOptions, async () => {
       try {
-        return {
-          html: await page.content(),
-          url: page.url(),
-          formValues: await readFormValues(page),
-          text: await readRenderedText(page)
-        };
+        const html = await page.content();
+        const url = page.url();
+        const formValues = await readFormValues(page);
+        const text = await readRenderedText(page);
+        const gate = pageMoveGate(url, {
+          respectRobots: browserOptions?.respectRobots,
+          tool: browserOptions?.tool || 'scrape_with_actions'
+        });
+        // The frames never cost the capture its main document.
+        let framesRead = { frames: [], leftOut: [] };
+        try {
+          framesRead = await readFrames(page, async (frameUrl) => {
+            await assertUrlAllowed(frameUrl, { resolveDns: true });
+            await gate(frameUrl, { alreadyRequested: true });
+          }, frameWalkMs);
+        } catch (framesErr) {
+          this.log('warn', 'Failed to read the frames of ' + what + ': ' + framesErr.message);
+        }
+        return { html, url, formValues, text, frames: framesRead.frames, framesLeftOut: framesRead.leftOut };
       } catch (captureErr) {
         this.log('warn', 'Failed to capture ' + what + ': ' + captureErr.message);
         return null;
@@ -1061,6 +1189,16 @@ export class ActionExecutor extends EventEmitter {
    * @returns {Promise<Object>} Action result
    */
   async executeGatedAction(page, action, executionContext) {
+    const dialogsBefore = page.__crawlforgeDialogs?.length ?? 0;
+    const actionResult = await this.executeGatedActionInner(page, action, executionContext);
+    // The dialogs the action raised (fix plan 7.2).
+    const dialogs = page.__crawlforgeDialogs?.slice(dialogsBefore) ?? [];
+    if (dialogs.length && actionResult && typeof actionResult === 'object') actionResult.dialogs = dialogs;
+    return actionResult;
+  }
+
+  /** executeGatedAction without the dialog record. */
+  async executeGatedActionInner(page, action, executionContext) {
     const browserOptions = executionContext?.browserOptions;
     // A navigate leaves the page it is on and gates the URL it is sent to.
     if (action.type !== 'navigate') await this.assertPageAllowed(page, browserOptions);
@@ -2166,6 +2304,28 @@ export class ActionExecutor extends EventEmitter {
     page.__crawlforgeDocLoads = 0;
     page.on?.('domcontentloaded', () => {
       page.__crawlforgeDocLoads++;
+    });
+
+    // JavaScript dialogs (fix plan 7.2), recorded for the action that raised
+    // them. With a listener Playwright no longer answers them itself, and an
+    // unanswered dialog hangs the page, so every one is answered: alert,
+    // confirm and prompt dismissed (what Playwright does with no listener),
+    // beforeunload accepted, because dismissing it cancels the navigation and
+    // a site's unsaved-changes guard would stop every click-away.
+    page.__crawlforgeDialogs = [];
+    page.on?.('dialog', async (dialog) => {
+      const type = dialog.type();
+      const accept = type === 'beforeunload';
+      page.__crawlforgeDialogs.push({
+        type,
+        message: String(dialog.message() ?? '').slice(0, DIALOG_MESSAGE_CHARS),
+        handled: accept ? 'accepted' : 'dismissed'
+      });
+      try {
+        await (accept ? dialog.accept() : dialog.dismiss());
+      } catch (_) {
+        // The page closed first or the dialog was already answered.
+      }
     });
 
     try {

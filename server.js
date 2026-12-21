@@ -1042,7 +1042,7 @@ registerToolIfEnabled("scrape_with_actions", {
       url: z.string().url().optional().describe("navigate: URL to navigate to — goes through the same SSRF and robots.txt gate as the initial URL"),
       waitUntil: z.enum(['load', 'domcontentloaded', 'networkidle', 'commit']).optional().describe("navigate: when to consider navigation complete")
     })).min(1).max(20).describe("Browser actions to perform before scraping"),
-    formats: z.array(z.enum(['markdown', 'html', 'json', 'text'])).default(['json']).describe("Output formats for scraped content. For an image, add a {type:\"screenshot\"} action where you want it taken."),
+    formats: z.array(z.enum(['markdown', 'html', 'json', 'text'])).default(['json']).describe("Output formats for scraped content. Same-origin and about:blank frames are read into text (each frame's text under a [frame: url] line), markdown and extractionOptions.selectors; cross-origin frames are not, and html is the main document only. For an image, add a {type:\"screenshot\"} action where you want it taken."),
     captureIntermediateStates: z.boolean().default(false).describe("Capture page state after each action: intermediateStates[] gets one entry per action (capturePoint is the action's 1-based position) with the url, title and the requested formats at that point"),
     formAutoFill: z.object({
       fields: z.array(z.object({

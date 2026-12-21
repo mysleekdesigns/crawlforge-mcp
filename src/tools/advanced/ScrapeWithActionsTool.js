@@ -17,6 +17,7 @@ import { stealthDocumentVerdict } from '../../utils/stealthVerdict.js';
 import { elementText } from '../../utils/elementText.js';
 import { parseFieldSpec } from '../basic/scrapeStructured.js';
 import { pageTitle } from '../../utils/pageTitle.js';
+import { spliceFrames, framesHtml, framesText } from '../../core/browser/frames.js';
 import { htmlToMarkdown } from '../../utils/htmlToMarkdown.js';
 import { resolveStealthEngine, redactProxyEntry, assertProxyEngineAllowed } from '../../core/StealthBrowserManager.js';
 import { actionQueue as sharedActionQueue } from '../../core/browser/actionQueue.js';
@@ -705,6 +706,17 @@ export class ScrapeWithActionsTool extends EventEmitter {
       if (!warnings.includes(warning)) warnings.push(warning);
     }
 
+    // Same-origin frames whose documents are not in the content (fix plan
+    // 7.1); cross-origin frames are left out by design and not named.
+    const framesLeftOut = chainResult.finalFramesLeftOut || [];
+    if (framesLeftOut.length) {
+      const named = framesLeftOut.slice(0, 3).map(({ url, reason }) => `${url} (${reason})`);
+      warnings.push(
+        `${framesLeftOut.length} same-origin frame${framesLeftOut.length === 1 ? ' was' : 's were'} left out of ` +
+        'text, markdown and selectors: ' + named.join('; ') + (framesLeftOut.length > 3 ? '; ...' : '')
+      );
+    }
+
     const success = chainResult.success && verdict.success;
     // attempts[] agrees with the verdict (fix plan 4.10): a chain that ran
     // every action and ended on a wall did not succeed on that attempt either.
@@ -899,6 +911,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
       navigated: result.navigated,
       // click/press/select/check: ms waited for the host's Crawl-delay first.
       pacedMs: result.pacedMs,
+      // JavaScript dialogs the action raised, and how each was answered.
+      dialogs: result.dialogs,
       jsResult: result.type === 'executeJavaScript' && result.result ? result.result.result : undefined
     }));
   }
@@ -908,7 +922,9 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
     for (const stateData of capturedStates) {
       try {
-        const $ = load(stateData.html);
+        // Same-origin frames placed in the page (fix plan 7.1).
+        const frames = stateData.frames || [];
+        const $ = spliceFrames(stateData.html, frames, { tagControls: true });
         // Never rendered as text — the same strip the batch worker does (R15).
         $('script, style, noscript, template, noframes').remove();
 
@@ -922,7 +938,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
         if (params.formats.includes('text')) {
           // The rendered text (hidden nodes left out), else the HTML flattened.
-          state.content.text = stateData.text ?? bodyFlatText($);
+          state.content.text = framesText(stateData.text, frames) ?? bodyFlatText($);
         }
 
         if (params.formats.includes('html')) {
@@ -938,7 +954,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
         }
 
         if (params.extractionOptions?.selectors) {
-          state.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, stateData.formValues);
+          state.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, stateData.formValues, frames);
         }
 
         states.push(state);
@@ -969,9 +985,14 @@ export class ScrapeWithActionsTool extends EventEmitter {
       if (!chainResult?.finalHtml) {
         return { success: false, content: {}, metadata: {} };
       }
+      // Same-origin and about:blank frame documents, placed in a reading copy
+      // of the page for Readability, markdown and selectors (fix plan 7.1);
+      // the html format stays the main document.
+      const frames = chainResult.finalFrames || [];
+      const readingHtml = framesHtml(chainResult.finalHtml, frames);
       const extractResult = await this.extractContentTool.execute({
         url: chainResult.finalUrl || params.url,
-        html: chainResult.finalHtml,
+        html: readingHtml,
         options
       });
 
@@ -982,12 +1003,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
       // carries the text too, and on a list page it returned one Readability
       // card out of twenty (live test 2026-12-21).
       if (chainResult?.finalHtml) {
-        const $ = load(chainResult.finalHtml);
+        const $ = spliceFrames(chainResult.finalHtml, frames, { tagControls: true });
         // Never rendered as text — the same strip the batch worker does (R15).
         $('script, style, noscript, template, noframes').remove();
         extractResult.content = extractResult.content || {};
         if (params.extractionOptions?.selectors) {
-          extractResult.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, chainResult.finalFormValues);
+          extractResult.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, chainResult.finalFormValues, frames);
         }
         // Readability picks a "main" block and drops form controls; on a small
         // post-action page (a demo form, a results panel) that leaves the
@@ -1001,7 +1022,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
         const readable = extractResult.content.text || '';
         // The rendered text, as the page showed it: a hidden "Loading..." is
         // not in it (fix plan 5.1). The flattened HTML when it could not be read.
-        const bodyText = chainResult.finalText ?? bodyFlatText($);
+        // Each frame's text follows under a [frame: url] line.
+        const bodyText = framesText(chainResult.finalText, frames) ?? bodyFlatText($);
         const notMainContent = extractResult.extractionMethod && extractResult.extractionMethod !== 'readability';
         if ((readable.length < 300 || notMainContent) && bodyText.length > readable.length) {
           extractResult.content.text = bodyText;
@@ -1022,7 +1044,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
         if (wantMarkdown) {
           const fromArticle = cleanedHTML && extractResult.extractionMethod === 'readability' &&
             extractResult.content.textSource !== 'body';
-          const markdown = this.pageMarkdown(fromArticle ? cleanedHTML : chainResult.finalHtml,
+          const markdown = this.pageMarkdown(fromArticle ? cleanedHTML : readingHtml,
             chainResult.finalUrl || params.url, params.extractionOptions);
           if (markdown) {
             extractResult.content.markdown = markdown;
@@ -1152,17 +1174,29 @@ export class ScrapeWithActionsTool extends EventEmitter {
    * attribute as the page's HTML has it. Checkbox, radio and option state
    * from `formValues` is written onto this copy first, so `:checked`,
    * `[checked]` and `option:checked` reflect what the actions did; the live
-   * page is never touched.
+   * page is never touched. A frame's controls (fix plan 7.1) carry
+   * `data-cf-v="k:i"` from spliceFrames and map to `frames[k - 1].formValues`
+   * by that position; the main document's controls carry none and map by
+   * position as before.
    */
-  extractWithSelectors($, selectors, formValues = []) {
+  extractWithSelectors($, selectors, formValues = [], frames = []) {
     const extracted = {};
-    const controls = $('input, textarea, select').toArray();
+    const controls = $('input, textarea, select').not('[data-cf-v]').toArray();
     syncFormState($, controls, formValues);
+    frames.forEach((frame, k) => {
+      syncFormState($, $(`[data-cf-v^="${k + 1}:"]`).toArray(), frame.formValues);
+    });
 
+    const liveValue = (el) => {
+      const tag = $(el).attr('data-cf-v');
+      if (!tag) return formValues[controls.indexOf(el)];
+      const [k, i] = tag.split(':').map(Number);
+      return frames[k - 1]?.formValues?.[i];
+    };
     const read = (el, attribute) => {
       if (!attribute) return elementText($, el);
       if (attribute === 'value') {
-        const live = formValues[controls.indexOf(el)];
+        const live = liveValue(el);
         if (live?.tag === el.name) return live.value;
       }
       return $(el).attr(attribute) ?? null;

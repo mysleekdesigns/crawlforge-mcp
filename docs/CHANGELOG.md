@@ -53,6 +53,27 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   up to five `actionResults` indexes.
 
 ### Changed
+- **`scrape_with_actions` reads same-origin frames.** The text, markdown and
+  `extractionOptions.selectors` covered the main document only, so a TinyMCE
+  editor's typed text and a frameset page's whole text were missing. Frames
+  that are same-origin with the page, or about:blank and srcdoc frames, are now
+  read with it: each frame's text follows the page's under a `[frame: url]`
+  line, and for markdown and selectors its body is placed right after its
+  iframe or frame element (in a `div` that keeps the body's attributes, so
+  `#tinymce` matches). `@value`, `:checked` and `option:checked` read a frame's
+  own controls. Cross-origin frames stay out. Each frame URL is held to the
+  same SSRF, blocklist and robots.txt gate as a page move; a same-origin frame
+  it refuses, one nested more than 3 deep, one past the first 20 or one over
+  about 1 MB is left out and named in `warnings`. The `html` format is still
+  the main document.
+- **JavaScript dialogs are answered and reported.** An action that raises an
+  alert, confirm, prompt or beforeunload dialog carries `dialogs` in its
+  `actionResults` entry (`scrape_with_actions` and `browser_session` act), one
+  `{ type, message, handled }` each with `message` cut to 500 characters; a
+  dialog raised while the page loads is on `navigations[0].dialogs`. Alert,
+  confirm and prompt are still dismissed, as Playwright did on its own;
+  beforeunload is now accepted, so a page's leave-this-page guard no longer
+  cancels the navigation a click or a `navigate` action starts.
 - **A json-only `scrape_with_actions` result keeps `extracted` inline when it
   is truncated.** `content.json.finalContent.text` is now its text view, so the
   preview is page text, not the head of the JSON, and `content.json.extracted`
