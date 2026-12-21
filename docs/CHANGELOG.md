@@ -55,6 +55,41 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   blocks are left intact. The model pass (PERSON/LOCATION) still reads only
   the main page text and says so in `warnings`.
 - **`browser_session` takes `redact_pii`** on `snapshot`, `act` and `read`.
+- **A failed `scrape_with_actions` chain returns the page it failed on**
+  (`finalUrl`, the page text, `extractionOptions.selectors` results), read
+  from the live page before the error screenshot, instead of a plain HTTP
+  re-fetch of the start URL that skipped the selectors. A page that cannot be
+  read gives empty content and no network call. `content.json.contentCapturedAt`
+  says `final`, `failure` or `none`. Over REST a chain that fails on a bot wall
+  is now a 502 `BLOCKED` naming the wall.
+- **Failure bodies are redacted and size-shaped.** `redact_pii` runs its regex
+  pass on a failed call too (never the model pass: a failure is free, and the
+  result says PERSON/LOCATION were not looked for), and `max_inline_chars`
+  applies to failures.
+- **The chain stops when the initial load is a bot wall or an HTTP error**,
+  before its first action, unless `continueOnActionError` is set; it is not
+  replayed by `maxRetries`. A challenge that replaces itself with the page
+  within the wall-grace window still runs.
+- **Refusals come before the browser queue.** An SSRF target, a blocklisted
+  host, a URL robots.txt disallows and an `executeJavaScript` chain on a server
+  with JavaScript off are refused with `queued_ms: 0`, without a page load or
+  an error screenshot.
+- **An action that moves the page onto a disallowed path is reported**: the
+  move gets its own `navigations` entry with the status the site answered, the
+  action is marked failed, and the chain stops. A move onto the site's own
+  error or bot page (an HTTP 4xx/5xx) gets a `next_step` saying it is a bot
+  block, not a robots rule, so `respect_robots: false` would not help.
+- **`next_step` names the wall or HTTP error a chain ended on**, with advice
+  that depends on the engine: stealth for a plain chain; for a stealth chain,
+  the other engine once, then your own proxy, never `stealth_mode`.
+- **Reporting:** a click, press, select or check that waited for the host's
+  Crawl-delay carries `pacedMs`; the robots gate's warnings (a
+  `respect_robots` override, a long Crawl-delay) reach `warnings`;
+  `navigations[0]` and `navigate` entries carry `ms`, and `navigate` entries
+  `trigger: "navigate"`; a slow stealth initial load past
+  `browserOptions.timeout` is warned about; `attempts[]` agrees with a failing
+  verdict (`blocked` on the last attempt); each failed attempt carries
+  `failedAction: {index, type, error}`.
 
 ## [6.25.1] - 2026-11-12
 

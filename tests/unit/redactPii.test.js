@@ -576,3 +576,72 @@ test('browser_session: model surcharge 0 for open, 3 for read', () => {
   assert.equal(redactionSurcharge('browser_session', { operation: 'close', ...model }), 0);
   assert.equal(redactionSurcharge('browser_session', { operation: 'read', ...model }), REDACT_PII_MODEL_CREDITS);
 });
+
+// ── failure bodies (fix plan 4.2) ────────────────────────────────────────────
+// A failed scrape_with_actions chain returns the page it failed on, so its
+// body carries page text: regex-redacted and size-shaped like a success,
+// charged nothing, and never sent to a model.
+
+test('a failure body is regex-redacted, charged 0, and never reaches the model', async () => {
+  const auth = makeFakeAuth({ toolCost: 8 }); // scrape_with_actions 5 + the model surcharge 3
+  let modelCalls = 0;
+  const mcpServer = { server: { createMessage: async () => { modelCalls++; return { content: { type: 'text', text: 'PERSON: Ada Lovelace' } }; } } };
+  const withAuth = makeWithAuth({ authManager: auth, logger: makeFakeLogger(), mcpServer });
+  const handler = withAuth('scrape_with_actions', async () => ({
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        success: false,
+        error: 'wait on selector "#never": timed out',
+        url: 'https://example.com/form',
+        content: { text: `Ada Lovelace typed ${EMAIL_TEXT}` },
+        actionResults: [{ type: 'wait', success: false, error: 'mail dana@example.com did not appear' }]
+      })
+    }]
+  }));
+
+  const result = await withoutLlmRoutes(mcpServer, () =>
+    handler({ url: 'https://example.com/form', actions: [], redact_pii: { mode: 'model' } }));
+  const parsed = textOf(result);
+
+  assert.equal(result.isError, true);
+  assert.equal(parsed._cost.actual, 0, 'a failure is free');
+  assert.equal(modelCalls, 0, 'the model pass is never run for a failure');
+  assert.equal(JSON.stringify(parsed).includes('dana@example.com'), false, 'no raw email anywhere');
+  assert.equal(JSON.stringify(parsed).includes('555 123 4567'), false, 'no raw phone anywhere');
+  assert.match(parsed.content.text, /^Ada Lovelace typed .*<EMAIL>/, 'names stay: no model pass');
+  assert.equal(parsed.redaction.model_ran, false);
+  assert.match(parsed.warnings.join(' '), /the call failed, so PERSON and LOCATION were not looked for/);
+  assert.equal(parsed.url, 'https://example.com/form', 'addresses are left intact');
+});
+
+test('an oversized failure body is shaped under the inline cap', async () => {
+  const store = new ResultStore({ baseDir: fs.mkdtempSync(path.join(os.tmpdir(), 'redact-pii-fail-store-')), ttlMs: 60000 });
+  setResultStoreForTests(store);
+  try {
+    const auth = makeFakeAuth({ toolCost: 5 });
+    const withAuth = makeWithAuth({ authManager: auth, logger: makeFakeLogger() });
+    const big = `${'padding. '.repeat(800)}${EMAIL_TEXT}`;
+    const handler = withAuth('scrape_with_actions', async () => ({
+      content: [{
+        type: 'text',
+        text: JSON.stringify({ success: false, error: 'wait timed out', url: 'https://example.com', content: { text: big } })
+      }]
+    }));
+
+    const result = await handler({ url: 'https://example.com', actions: [], redact_pii: true, max_inline_chars: 2000 });
+    const parsed = textOf(result);
+
+    assert.equal(result.isError, true);
+    assert.equal(parsed.truncated, true, 'the failure body was stored and shaped');
+    assert.equal(parsed.success, false);
+    assert.equal(parsed.error.startsWith('wait timed out'), true);
+    assert.equal(parsed._cost.actual, 0);
+    const readBack = JSON.parse((await readResultHandler({
+      handle: parsed.result_handle, operation: 'search', query: 'example.com'
+    })).content[0].text);
+    assert.equal(JSON.stringify(readBack).includes('dana@example.com'), false, 'what was stored is redacted');
+  } finally {
+    setResultStoreForTests(null);
+  }
+});

@@ -132,9 +132,86 @@ export const CLASS_HINTS = Object.freeze({
   js_disabled: () =>
     'executeJavaScript is turned off on this server and refused on every call - do not retry it. ' +
     'Read values with extractionOptions.selectors (append @attr for an attribute), or use extract_embedded_state for a framework payload.',
+  // scrape_with_actions ended on a wall or an HTTP error page (fix plan 4.3):
+  // the selector and the site's speed are beside the point, and robots.txt
+  // has nothing to do with it.
+  wall: (tool, { vendor, status, stealth, engine }) =>
+    `The chain ended on a${vendor ? ` ${vendor}` : ''} bot wall${status ? ` (HTTP ${status})` : ''}, not the page - not a selector problem, so do not retry the same chain. ` +
+    chainBlockAdvice(stealth, engine),
+  http_error: (tool, { status, stealth, engine }) =>
+    (status === 429
+      ? 'The site answered HTTP 429: it is rate-limiting this address. Wait before trying again, and do not loop. '
+      : status >= 500
+        ? `The site answered HTTP ${status}: a server error, often a bot block served as an error page. `
+        : `The site answered HTTP ${status}: it refused the page. `) +
+    'This is not a selector problem. ' + chainBlockAdvice(stealth, engine),
+  // An action moved the page onto a disallowed path the site uses for its
+  // error or bot page (DuckDuckGo's 418, fix plan 4.4): the page asked for
+  // was allowed, so the robots override is no way through.
+  moved_to_error: (tool, { status, stealth, engine }) =>
+    `An action moved the page onto the site's own error or bot page (HTTP ${status}), on a path robots.txt disallows: ` +
+    'a bot block, not a robots rule on the page you asked for, so respect_robots:false would only load the error page. ' +
+    chainBlockAdvice(stealth, engine),
   unknown_context: () =>
     'That contextId is not open in this server process (never created, already cleaned up, or lost on a restart). Run stealth_mode operation:"create_context" first and pass the contextId it returns.'
 });
+
+/**
+ * What a blocked scrape_with_actions chain can still try. Without stealth,
+ * the stealth browser; with it, the other engine once, then the caller's own
+ * proxy - stealth_mode runs the same two engines, so it is no step up.
+ */
+function chainBlockAdvice(stealth, engine) {
+  if (!stealth) return 'Run the chain again with browserOptions.stealth:true.';
+  const other = engine === 'camoufox' ? 'chromium' : 'camoufox';
+  return 'Do not call stealth_mode: it runs the same engines. ' +
+    `Try the other engine once (browserOptions.engine:"${other}"); ` +
+    'for a block on the network address, route the chain through your own residential proxy with browserOptions.proxyRotation (Chromium only); ' +
+    'otherwise get the content from another source.';
+}
+
+/** classifyError classes a wall or HTTP error never overrides (fix plan 4.3). */
+const CHAIN_FAILURE_YIELDS_TO = new Set(['ssrf', 'host_blocked', 'blocked', 'validation', 'robots']);
+
+/**
+ * The class of a failed scrape_with_actions chain from where it ended: a
+ * named wall (top level, or on the last navigation) or an HTTP error status.
+ * A 404 stays not_found. Null when the page it ended on was neither.
+ *
+ * @returns {{ cls: 'wall'|'http_error'|'not_found', params: object } | null}
+ */
+export function classifyChainFailure(parsed, params = {}) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const last = Array.isArray(parsed.navigations) ? parsed.navigations.at(-1) : null;
+  const blocked = parsed.blocked || last?.blocked;
+  const status = typeof parsed.httpStatus === 'number' ? parsed.httpStatus
+    : typeof last?.httpStatus === 'number' ? last.httpStatus : null;
+  const context = {
+    vendor: blocked?.vendor ?? null,
+    status,
+    stealth: params?.browserOptions?.stealth === true,
+    engine: parsed.engine ?? params?.browserOptions?.engine ?? null
+  };
+  if (blocked) return { cls: 'wall', params: context };
+  if (status === 404) return { cls: 'not_found', params: context };
+  if (status !== null && status >= 400) return { cls: 'http_error', params: context };
+  return null;
+}
+
+/**
+ * A robots refusal of a move an action made onto an HTTP error page: the last
+ * navigation has a `trigger` (an action caused it) and a status of 400 or
+ * more. Null otherwise, and the robots hint stands.
+ */
+function movedToErrorPage(parsed, params = {}) {
+  const last = Array.isArray(parsed?.navigations) ? parsed.navigations.at(-1) : null;
+  if (!last?.trigger || !(last.httpStatus >= 400)) return null;
+  return {
+    status: last.httpStatus,
+    stealth: params?.browserOptions?.stealth === true,
+    engine: parsed.engine ?? params?.browserOptions?.engine ?? null
+  };
+}
 
 /** The strings that describe what went wrong: the error fields, or the whole text. */
 function errorStrings(parsed, text) {
@@ -202,9 +279,17 @@ export function classifyError(parsed, text) {
 }
 
 /** The hint for this result: the second-stage hint after an escalation, the error class's, else the tool's. */
-function hintFor(toolName, parsed, text) {
+function hintFor(toolName, parsed, text, params) {
   if (ESCALATING_TOOLS.has(toolName) && parsed?.escalated === true) return SCRAPE_ESCALATED_HINT;
   const c = classifyError(parsed, text);
+  if (toolName === 'scrape_with_actions' && c?.cls === 'robots') {
+    const moved = movedToErrorPage(parsed, params);
+    if (moved) return CLASS_HINTS.moved_to_error(toolName, moved);
+  }
+  if (toolName === 'scrape_with_actions' && !CHAIN_FAILURE_YIELDS_TO.has(c?.cls)) {
+    const chain = classifyChainFailure(parsed, params);
+    if (chain) return CLASS_HINTS[chain.cls](toolName, chain.params);
+  }
   return c ? CLASS_HINTS[c.cls](toolName, c.params) : FALLBACK_HINTS[toolName];
 }
 
@@ -212,9 +297,10 @@ function hintFor(toolName, parsed, text) {
  * Append the hint for `toolName` to a failed result in place: `isError: true`,
  * or a JSON body with `success: false` (several tools return that without the
  * flag). No-op for success results, unknown tools, non-text content, or a
- * hint already present.
+ * hint already present. `params` (the call's input) picks the wording for a
+ * blocked scrape_with_actions chain.
  */
-export function appendFallbackHint(toolName, result) {
+export function appendFallbackHint(toolName, result, params) {
   if (!FALLBACK_HINTS[toolName]) return result;
   // Parsed first: which hint a `scrape` failure gets depends on whether the
   // body says the escalation already ran.
@@ -226,7 +312,7 @@ export function appendFallbackHint(toolName, result) {
   // An error that already names its next step — a reddit.com refusal points
   // at reddit_search — keeps it: the tool's generic hint would contradict it.
   if (parsed?.next_step || /\bNext step:/.test(first.text)) return result;
-  const hint = hintFor(toolName, parsed, first.text);
+  const hint = hintFor(toolName, parsed, first.text, params);
   if (!hint || first.text.includes(hint)) return result;
   if (parsed) {
     parsed.next_step = hint;

@@ -438,7 +438,7 @@ async function askModel(complete, text, wanted) {
  * @param {{ complete?: (prompt: string, options: object) => Promise<{ text: string }> }} deps
  * @returns {Promise<{ redacted: boolean, modelRan: boolean }>}
  */
-export async function applyRedaction(toolName, resultObject, params, { complete } = {}) {
+export async function applyRedaction(toolName, resultObject, params, { complete, failed = false } = {}) {
   const paths = REDACTION_TOOLS[toolName];
   const resolved = resolveRedaction(params?.redact_pii);
   if (!paths || !resolved || !redactionApplies(toolName, params)) return { redacted: false, modelRan: false };
@@ -460,7 +460,11 @@ export async function applyRedaction(toolName, resultObject, params, { complete 
   const targets = collectTexts(resultObject, paths);
 
   let modelRan = false;
-  if (resolved.modelEntities.length > 0 && typeof complete === 'function') {
+  // A failed call is charged nothing, so it buys no model pass either (fix
+  // plan 4.2): its body still carries page text, and gets the regex pass.
+  if (failed && resolved.modelEntities.length > 0) {
+    warnings.push(`redact_pii: the call failed, so ${resolved.modelEntities.join(' and ')} were not looked for; the result carries the regex redactions only`);
+  } else if (resolved.modelEntities.length > 0 && typeof complete === 'function') {
     let budget = MODEL_BUDGET_CHARS;
     let capped = false;
     let failure = null;
@@ -533,15 +537,15 @@ export async function applyRedaction(toolName, resultObject, params, { complete 
  * @param {string} toolName
  * @param {object} resultObject
  * @param {object} params
- * @param {{ mcpServer?: object|null }} [deps]
+ * @param {{ mcpServer?: object|null, failed?: boolean }} [deps] - failed: regex pass only
  */
-export async function runRedactionStage(toolName, resultObject, params, { mcpServer = null } = {}) {
+export async function runRedactionStage(toolName, resultObject, params, { mcpServer = null, failed = false } = {}) {
   const resolved = resolveRedaction(params?.redact_pii);
-  const complete = resolved && resolved.modelEntities.length > 0
+  const complete = !failed && resolved && resolved.modelEntities.length > 0
     ? async (prompt, options) => {
       const { SamplingClient } = await import('../core/SamplingClient.js');
       return new SamplingClient({ mcpServer }).complete(prompt, options);
     }
     : undefined;
-  return applyRedaction(toolName, resultObject, params, { complete });
+  return applyRedaction(toolName, resultObject, params, { complete, failed });
 }

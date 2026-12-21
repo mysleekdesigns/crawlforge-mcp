@@ -624,7 +624,10 @@ describe('Phase 0 — retries off by default, screenshotOnError forwarded, attem
     const result = await tool.execute({ url: 'https://example.com', actions: [WAIT_ACTION], captureScreenshots: false, maxRetries: 1 });
     assert.equal(result.attempt, 2);
     assert.equal(result.attempts.length, 2);
-    assert.deepEqual(result.attempts[0], { attempt: 1, success: false, error: 'timeout', actionsExecuted: 1, successfulActions: 0, failedActions: 1 });
+    assert.deepEqual(result.attempts[0], {
+      attempt: 1, success: false, error: 'timeout', actionsExecuted: 1, successfulActions: 0, failedActions: 1,
+      failedAction: { index: 0, type: 'wait', error: 'timeout' } // fix plan 4.11
+    });
     assert.deepEqual(result.attempts[1], { attempt: 2, success: true, actionsExecuted: 1, successfulActions: 1, failedActions: 0 });
     assert.equal(result.actionResults[0].id, 'a2', 'the reported attempt\'s action results are in actionResults');
   });

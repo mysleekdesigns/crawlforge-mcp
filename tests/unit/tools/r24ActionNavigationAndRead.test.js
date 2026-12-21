@@ -110,7 +110,7 @@ describe('2.4 — a click or submit that loads another page is a reported naviga
     assert.equal(result.url, `${BASE}/list`, 'url stays the one asked for');
     assert.equal(result.finalUrl, `${BASE}/page2`);
     assert.deepEqual(result.navigations, [
-      { url: `${BASE}/list`, finalUrl: `${BASE}/list`, httpStatus: 200 },
+      { url: `${BASE}/list`, finalUrl: `${BASE}/list`, httpStatus: 200, ms: result.navigations[0].ms },
       { url: `${BASE}/page2`, finalUrl: `${BASE}/page2`, httpStatus: 200, trigger: 'click' }
     ]);
     assert.equal(result.actionResults[0].navigated, true, 'actionResults carry the navigated flag');
@@ -144,7 +144,12 @@ describe('2.4 — a click or submit that loads another page is a reported naviga
 
     assert.equal(result.success, false);
     assert.match(result.error, /robots/i);
-    assert.equal(result.navigations.length, 1, 'a refused move is not a navigation the chain made');
+    // Fix plan 4.4: the move is one the chain made, so it is reported, and
+    // the click that made it is the failed action.
+    assert.equal(result.navigations.length, 2);
+    assert.deepEqual(result.navigations[1], { url: `${BASE}/private`, finalUrl: `${BASE}/private`, httpStatus: 200, trigger: 'click' });
+    assert.equal(result.results.at(-1).success, false);
+    assert.equal(result.results.at(-1).errorCode, 'ROBOTS_DISALLOWED');
   });
 
   test('a form posted back to the same URL is a navigation (fix plan 1.2)', async () => {

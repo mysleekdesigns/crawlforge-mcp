@@ -1075,8 +1075,8 @@ registerToolIfEnabled("scrape_with_actions", {
       includeLinks: z.boolean().default(true),
       includeImages: z.boolean().default(true)
     }).optional().describe("Content extraction options. selectors results are returned as content.json.extracted, so include \"json\" in formats when passing selectors — without it the extraction is not part of the response. Append @attr to a selector to read an attribute instead of the text (\"a.next@href\"); @value on an input, textarea or select reads what it holds after the actions (typed or selected), and any other @attr reads the attribute as written in the page's HTML. :checked, [checked] and option:checked reflect the checkbox, radio and select state after the actions."),
-    continueOnActionError: z.boolean().default(false).describe("Continue executing actions if one fails. A call that succeeds past failed actions names them in warnings (actionResults[i] and the action type)."),
-    maxRetries: z.number().min(0).max(3).default(0).describe("Whole-chain retries on failure (0-3). A retry re-navigates to the starting URL and replays every action; each attempt is reported under attempts[]."),
+    continueOnActionError: z.boolean().default(false).describe("Continue executing actions if one fails. A call that succeeds past failed actions names them in warnings (actionResults[i] and the action type). It also runs the actions when the initial load is a bot wall or an HTTP error page, where the chain otherwise stops before its first action."),
+    maxRetries: z.number().min(0).max(3).default(0).describe("Whole-chain retries on failure (0-3). A retry re-navigates to the starting URL and replays every action; each attempt is reported under attempts[], a failed one naming the action that stopped it in failedAction. A retry replays the same selectors, so it does not fix a selector that matches nothing."),
     screenshotOnError: z.boolean().default(true).describe("Capture screenshot when an error occurs"),
     respect_robots: COMPLIANCE_PARAMS.respect_robots,
     ...MAX_INLINE_CHARS_PARAM,

@@ -40,6 +40,57 @@ const ACTION_TIMEOUT_GRACE_MS = 2000;
 // to work cost several times its stated timeout.
 const RECOVERY_TIMEOUT_MS = 3000;
 
+/** The executeJavaScript refusal; scrape_with_actions also gives it before the queue (fix plan 4.6). */
+export const JS_DISABLED_MESSAGE =
+  'JavaScript execution is disabled for security reasons. ' +
+  'Set ALLOW_JAVASCRIPT_EXECUTION=true environment variable to enable (NOT recommended in production). ' +
+  'This feature allows arbitrary code execution and should only be used in trusted environments.';
+
+// How long a failed chain waits to read the page it failed on (fix plan 4.1).
+const FAILURE_CAPTURE_TIMEOUT_MS = 3000;
+
+/**
+ * Throw INITIAL_NAVIGATION_FAILED when the initial load is a named wall or an
+ * HTTP error. The status is re-read from the page now, not taken from
+ * `initial.httpStatus`: that was read before checkNavigation's wall-grace
+ * window, and a challenge served as 403 that reloaded into the real page
+ * within it must not stop a chain that would succeed. Not a gate refusal
+ * code, so the error screenshot still runs; thrown before the retry loop, so
+ * the chain is never replayed.
+ */
+function assertInitialLoadUsable(page, initial) {
+  const status = page.__crawlforgeNavigation?.status ?? null;
+  if (!initial?.blocked && !(status >= 400)) return;
+  const what = initial?.blocked
+    ? `reached a ${initial.blocked.vendor} bot wall${status ? ` (HTTP ${status})` : ''}`
+    : `answered HTTP ${status}`;
+  throw Object.assign(
+    new Error(`The initial page load ${what}, so the chain was stopped before its first action. Set continueOnActionError:true to run the actions anyway.`),
+    { code: 'INITIAL_NAVIGATION_FAILED' }
+  );
+}
+
+/**
+ * The robots gate's warnings for a chain (a respect_robots override, a long
+ * Crawl-delay): the initial load's and the last navigate action's, once each.
+ */
+function chainGateWarnings(executionContext) {
+  return [...new Set([
+    ...(executionContext?.initialGateWarnings || []),
+    ...(executionContext?.page?.__crawlforgeGateWarnings || [])
+  ])];
+}
+
+/** `promise`, or a rejection after `ms`; the timer never holds the process open. */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 // How long a navigation whose document reads as a wall is watched for the wall
 // replacing itself before it is reported, re-read every NAVIGATION_WALL_POLL_MS.
 // AWS WAF's interstitial reloads into amazon.com's homepage about 0.4 s after
@@ -283,6 +334,10 @@ const ActionChainSchema = z.object({
   retryChain: z.number().min(0).max(3).default(0),
   // Per-chain override of the constructor's enableScreenshotOnError.
   screenshotOnError: z.boolean().optional(),
+  // Stop before the first action when the initial load is a wall or an HTTP
+  // error (fix plan 4.5). scrape_with_actions sets it; scrape's screenshot
+  // and branding renders read whatever page loaded, and leave it off.
+  stopOnUnusableInitialLoad: z.boolean().default(false),
   metadata: z.record(z.any()).prefault({})
 });
 
@@ -404,8 +459,12 @@ export class ActionExecutor extends EventEmitter {
       let chainResult;
       
       try {
+        const loadStartedAt = Date.now();
         page = await this.initializePage(url, browserOptions);
         executionContext.page = page;
+        // A navigate action replaces the page's gate warnings with its own;
+        // the initial load's are kept here (fix plan 4.7).
+        executionContext.initialGateWarnings = page.__crawlforgeGateWarnings || [];
 
         // Cookie/consent wall on the landing page (browserOptions.consent,
         // off unless asked for). A `navigate` action does the same for its
@@ -416,7 +475,20 @@ export class ActionExecutor extends EventEmitter {
 
         // navigations[0] is the initial load; each `navigate` action appends
         // its own (executeNavigateAction).
-        executionContext.navigations = [await this.checkNavigation(page, url, browserOptions)];
+        // `ms`: page creation through goto, challenge handling, consent and
+        // the wall check (fix plan 4.8). Stealth challenge handling runs after
+        // the navigation, outside browserOptions.timeout.
+        executionContext.navigations = [{
+          ...await this.checkNavigation(page, url, browserOptions),
+          ms: Date.now() - loadStartedAt
+        }];
+
+        // A wall or an HTTP error on the initial load: the actions were written
+        // for the page, and running them on the wall only times them out one
+        // by one (fix plan 4.5). Unless continueOnError asks for them anyway.
+        if (validatedChain.stopOnUnusableInitialLoad && !validatedChain.continueOnError) {
+          assertInitialLoadUsable(page, executionContext.navigations[0]);
+        }
 
         // Execute chain with potential retries
         chainResult = await this.executeChainWithRetries(executionContext);
@@ -450,6 +522,27 @@ export class ActionExecutor extends EventEmitter {
         this.stats.failedChains++;
         executionContext.success = false;
         executionContext.error = error.message;
+
+        // The page the chain failed on, so the caller gets its text and the
+        // selectors run over it instead of a plain re-fetch of the start URL
+        // (fix plan 4.1). Read before the error screenshot so the two match;
+        // capped, because a page that hung the chain can hang content() too.
+        // Not when the gate refused: it has already emptied the page.
+        if (page && !gateRefusalCode(error)) {
+          try {
+            const failState = await withTimeout(
+              this.captureState(page, browserOptions, 'page content at failure'),
+              FAILURE_CAPTURE_TIMEOUT_MS
+            );
+            if (failState) {
+              executionContext.finalHtml = failState.html;
+              executionContext.finalUrl = failState.url;
+              executionContext.finalFormValues = failState.formValues;
+            }
+          } catch (captureErr) {
+            this.log('warn', 'Failed to capture the page at failure: ' + captureErr.message);
+          }
+        }
 
         // Capture error screenshot if enabled
         if ((validatedChain.screenshotOnError ?? this.enableScreenshotOnError) && page) {
@@ -542,6 +635,7 @@ export class ActionExecutor extends EventEmitter {
         navigationStatus: executionContext.page?.__crawlforgeNavigation?.status ?? null,
         navigations: executionContext.navigations || [],
         consent: executionContext.consent,
+        gateWarnings: chainGateWarnings(executionContext),
         executionTime: Date.now() - startTime,
         results: executionContext.results,
         attempt: executionContext.attempt,
@@ -566,6 +660,14 @@ export class ActionExecutor extends EventEmitter {
         url,
         executionTime: Date.now() - startTime,
         error: error.message,
+        // The page as it stood when the chain failed (4.1); absent when it
+        // could not be read or the gate refused it.
+        finalUrl: executionContext?.finalUrl,
+        finalHtml: executionContext?.finalHtml,
+        finalFormValues: executionContext?.finalFormValues || [],
+        navigationStatus: executionContext?.page?.__crawlforgeNavigation?.status ?? null,
+        consent: executionContext?.consent,
+        gateWarnings: chainGateWarnings(executionContext),
         // Preserve whatever was captured before the failure (per-action
         // results, the error screenshot, and any intermediate-state
         // captures) instead of discarding them.
@@ -600,14 +702,16 @@ export class ActionExecutor extends EventEmitter {
           // (form half-filled, menu open, possibly a different URL) is not a
           // retry. Reload the starting URL so every attempt begins where the
           // first one did.
+          const reloadStartedAt = Date.now();
           await this.navigateToUrl(page, executionContext.url, {
             browserOptions: executionContext.browserOptions
           });
           // Only the last attempt's navigations are reported, so the reload
           // that starts this one is navigations[0].
-          executionContext.navigations = [
-            await this.checkNavigation(page, executionContext.url, executionContext.browserOptions)
-          ];
+          executionContext.navigations = [{
+            ...await this.checkNavigation(page, executionContext.url, executionContext.browserOptions),
+            ms: Date.now() - reloadStartedAt
+          }];
         }
 
         // Execute actions in sequence
@@ -643,7 +747,9 @@ export class ActionExecutor extends EventEmitter {
             this.stats.failedActions++;
             
             // Handle action failure
-            if (!action.continueOnError && !chain.continueOnError) {
+            // `halt`: the action moved the page somewhere the gate refused
+            // (refusedMove); the page is empty, so nothing after it can run.
+            if (actionResult.halt || (!action.continueOnError && !chain.continueOnError)) {
               throw Object.assign(new Error('Action failed: ' + actionResult.error), { code: actionResult.errorCode });
             }
           }
@@ -884,6 +990,31 @@ export class ActionExecutor extends EventEmitter {
   }
 
   /**
+   * A chain action that moved the page somewhere the gate refused (fix plan
+   * 4.4): the move gets its `navigations` entry, with the status the site
+   * answered, and the action is reported failed with `halt` set, so the chain
+   * stops even under continueOnError and is not replayed (the error keeps the
+   * gate's code). Only for a chain, which reports navigations; a browser
+   * session still gets the refusal thrown.
+   */
+  refusedMove(action, actionResult, error, code, landedUrl, landedNavigation, executionContext) {
+    const httpStatus = landedNavigation?.url === landedUrl && Number.isInteger(landedNavigation.status)
+      ? landedNavigation.status
+      : null;
+    executionContext.navigations.push({ url: landedUrl, finalUrl: landedUrl, httpStatus, trigger: action.type });
+    const siteAnswer = httpStatus >= 400 ? ` The site answered HTTP ${httpStatus}: its own error or bot page.` : '';
+    return {
+      ...actionResult,
+      success: false,
+      result: undefined,
+      error: actionErrorMessage(action, error) + siteAnswer,
+      errorCode: code,
+      halt: true,
+      ...(NAVIGATED_REPORT_TYPES.has(action.type) ? { navigated: true } : {})
+    };
+  }
+
+  /**
    * Run one action with the page held to the gate before it and after it.
    * Before, because an action must not read or drive a page that moved while
    * nothing was looking; after, because the action is what usually moves it,
@@ -901,9 +1032,23 @@ export class ActionExecutor extends EventEmitter {
     const loadsBefore = page.__crawlforgeDocLoads ?? 0;
     // A navigate waits its turn in its own pre-flight; these can send the page
     // somewhere too, and the request goes out before anything can ask.
-    if (REQUESTING_ACTION_TYPES.has(action.type)) await paceBrowserAction(urlBefore);
+    const pacedMs = REQUESTING_ACTION_TYPES.has(action.type) ? await paceBrowserAction(urlBefore) : undefined;
     const actionResult = await this.executeActionInternal(page, action, executionContext);
-    await this.assertPageAllowed(page, browserOptions);
+    // How long it waited for the host's Crawl-delay first (fix plan 4.7): a
+    // 30 s pause on news.ycombinator.com was otherwise unexplained.
+    if (pacedMs !== undefined && actionResult && typeof actionResult === 'object') actionResult.pacedMs = pacedMs;
+    // Where the action left the page, read before the gate empties a page it
+    // refuses: a type that drew a 418 bot page onto a disallowed path is a
+    // move the chain made, not a robots refusal of the page asked for.
+    const landedUrl = page.url();
+    const landedNavigation = page.__crawlforgeNavigation;
+    try {
+      await this.assertPageAllowed(page, browserOptions);
+    } catch (error) {
+      const refused = action.type !== 'navigate' && executionContext?.navigations && gateRefusalCode(error);
+      if (!refused) throw error;
+      return this.refusedMove(action, actionResult, error, refused, landedUrl, landedNavigation, executionContext);
+    }
     // A click that followed a link or a submit that posted a form is a
     // navigation nobody asked for by name. It has just passed the gate above;
     // it gets the same wall check and the same `navigations` entry a navigate
@@ -1637,7 +1782,10 @@ export class ActionExecutor extends EventEmitter {
     const navigation = await this.checkNavigation(page, action.url, executionContext?.browserOptions, {
       graceMs: Math.min(NAVIGATION_WALL_GRACE_MS, timeout - (Date.now() - startedAt))
     });
-    executionContext?.navigations?.push(navigation);
+    // `trigger: "navigate"` like every other entry an action adds (fix plan
+    // 4.9; index 0, the initial load, is the only one without), and `ms`, the
+    // navigation through its consent and wall checks (4.8).
+    executionContext?.navigations?.push({ ...navigation, trigger: 'navigate', ms: Date.now() - startedAt });
 
     return {
       url: action.url,
@@ -1758,11 +1906,7 @@ export class ActionExecutor extends EventEmitter {
     const allowJsExecution = process.env.ALLOW_JAVASCRIPT_EXECUTION === 'true';
     
     if (!allowJsExecution) {
-      throw new Error(
-        'JavaScript execution is disabled for security reasons. ' +
-        'Set ALLOW_JAVASCRIPT_EXECUTION=true environment variable to enable (NOT recommended in production). ' +
-        'This feature allows arbitrary code execution and should only be used in trusted environments.'
-      );
+      throw new Error(JS_DISABLED_MESSAGE);
     }
     
     const script = typeof action.script === 'string' ? action.script : '';

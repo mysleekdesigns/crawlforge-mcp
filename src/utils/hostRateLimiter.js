@@ -160,8 +160,10 @@ export function getHostBlock(url, now = Date.now()) {
  * Never throws — a limiter failure must not block a legitimate fetch.
  * @param {string} url
  * @param {{ crawlDelayMs?: number }} [options] `crawlDelayMs` from robots.txt
+ * @returns {Promise<number>} how long the call waited, in ms
  */
 export async function throttleHost(url, options = {}) {
+  const started = Date.now();
   const host = hostOf(url);
   const crawlDelayMs = Number(options.crawlDelayMs) > 0 ? Number(options.crawlDelayMs) : 0;
 
@@ -182,12 +184,13 @@ export async function throttleHost(url, options = {}) {
     if (wait > 0) await sleep(wait);
   }
 
-  if (config.rateLimit.perDomain === false) return; // our own throttle disabled
+  if (config.rateLimit.perDomain === false) return Date.now() - started; // our own throttle disabled
   try {
     await limiter().checkLimit(url);
   } catch {
     /* never block a fetch on a limiter error */
   }
+  return Date.now() - started;
 }
 
 /** Test/diagnostic hook. */

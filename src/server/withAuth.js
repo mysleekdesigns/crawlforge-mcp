@@ -96,11 +96,11 @@ function shapeLargeResult(toolName, result, params) {
  *
  * @returns {Promise<boolean>} whether a model pass actually completed
  */
-async function redactResult(toolName, result, params, mcpServer) {
+async function redactResult(toolName, result, params, mcpServer, failed) {
   if (!result || !Array.isArray(result.content) || result.content[0]?.type !== 'text') return false;
   let parsed;
   try { parsed = JSON.parse(result.content[0].text); } catch { return false; }
-  const { redacted, modelRan } = await runRedactionStage(toolName, parsed, params, { mcpServer });
+  const { redacted, modelRan } = await runRedactionStage(toolName, parsed, params, { mcpServer, failed });
   if (!redacted) return false;
   result.content[0].text = JSON.stringify(parsed, null, 2);
   if (result.structuredContent) result.structuredContent = parsed;
@@ -224,9 +224,12 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // stored — and what read_result later serves — is already redacted.
         // Internal (website REST proxy) requests are redacted too: the text
         // is the same text, and the website has no copy of it to scrub.
-        if (!isErrorResult && redactionApplies(toolName, params)) {
+        // A failure body is redacted as well, regex pass only: a failed
+        // scrape_with_actions chain returns the page it failed on (fix plan
+        // 4.2), and a failed call is charged nothing, model pass included.
+        if (redactionApplies(toolName, params)) {
           try {
-            redactionModelRan = await redactResult(toolName, result, params, mcpServer);
+            redactionModelRan = await redactResult(toolName, result, params, mcpServer, isErrorResult);
           } catch {
             /* redaction must never break the request path */
           }
@@ -235,8 +238,9 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // Phase 2: a result over max_inline_chars is stored and returned as
         // a preview plus a result_handle for read_result. Internal (website
         // REST proxy) requests are left whole — the website applies its own
-        // threshold with its own store.
-        if (!isErrorResult && !internal && toolName in INLINE_THRESHOLD_TOOLS) {
+        // threshold with its own store. Failure bodies too: one can carry
+        // the whole page the chain failed on (fix plan 4.2).
+        if (!internal && toolName in INLINE_THRESHOLD_TOOLS) {
           try { shapeLargeResult(toolName, result, params); } catch { /* shaping must never break the request path */ }
         }
 
@@ -297,7 +301,7 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // error text (R24 4.5). Neither touches the charge, settled above.
         try {
           normalizeErrorResult(result);
-          appendFallbackHint(toolName, result);
+          appendFallbackHint(toolName, result, params);
         } catch { /* never break the request path */ }
 
         // creditCost === 0 means a genuinely free call (e.g. serp_rank when

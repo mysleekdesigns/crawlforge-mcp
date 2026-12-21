@@ -5,7 +5,9 @@
 
 import { z } from 'zod';
 import { EventEmitter } from 'events';
-import ActionExecutor from '../../core/ActionExecutor.js';
+import ActionExecutor, { JS_DISABLED_MESSAGE } from '../../core/ActionExecutor.js';
+import { assertUrlAllowed } from '../../utils/ssrfGuard.js';
+import { browserPreflightCheck } from '../../utils/robotsGate.js';
 import { load } from 'cheerio';
 import { flattenText } from 'crawlforge-extractors';
 
@@ -375,6 +377,13 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
       this.stats.totalSessions++;
       const sessionId = this.generateSessionId();
+
+      // What would be refused inside the slot anyway is refused before taking
+      // one (fix plan 4.6): a GitHub search URL waited its turn in the queue
+      // and launched a browser only to be told robots.txt disallows it.
+      const refusal = await this.preflightRefusal(validated, sessionId);
+      if (refusal) return refusal;
+
       const enqueuedAt = Date.now();
 
       if (this.enableLogging) {
@@ -392,6 +401,47 @@ export class ScrapeWithActionsTool extends EventEmitter {
     } catch (error) {
       this.log('error', `Scrape with actions failed: ${error.message}`);
       throw new Error(`Scrape with actions failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * The refusals the chain would meet in its slot, asked before it takes one:
+   * the SSRF guard, the blocklist and robots.txt on the start URL, and an
+   * executeJavaScript action that would stop the chain on a server where it
+   * is turned off. Each comes back as the failure body the chain would have
+   * returned, with nothing run and `queued_ms: 0`; null when none applies.
+   * The in-slot checks still run (DNS rebinding, the page moving).
+   */
+  async preflightRefusal(validated, sessionId) {
+    try {
+      await assertUrlAllowed(validated.url, { resolveDns: true });
+      await browserPreflightCheck(validated.url, { respectRobots: validated.respect_robots });
+      if (process.env.ALLOW_JAVASCRIPT_EXECUTION !== 'true' && !validated.continueOnActionError &&
+          validated.actions.some((action) => action.type === 'executeJavaScript' && !action.continueOnError)) {
+        throw new Error(JS_DISABLED_MESSAGE);
+      }
+      return null;
+    } catch (error) {
+      this.stats.failedSessions++;
+      return {
+        success: false,
+        sessionId,
+        url: validated.url,
+        finalUrl: validated.url,
+        executionTime: 0,
+        error: error.message,
+        navigations: [],
+        actionResults: [],
+        attempt: 0,
+        attempts: [],
+        totalActions: validated.actions.length,
+        successfulActions: 0,
+        failedActions: 0,
+        actionsExecuted: 0,
+        content: {},
+        screenshots: [],
+        queued_ms: 0
+      };
     }
   }
 
@@ -522,6 +572,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
         timeout: browserOptions.timeout || 30000,
         retryChain: params.maxRetries,
         screenshotOnError: params.screenshotOnError,
+        stopOnUnusableInitialLoad: true,
         metadata: {
           sessionId: sessionContext.id,
           originalActionCount: params.actions.length,
@@ -565,17 +616,25 @@ export class ScrapeWithActionsTool extends EventEmitter {
     // results, so the reported attempt's came back twice (R24 4.4).
     const attempts = (chainResult.attempts || [
       { attempt: 1, success: chainResult.success, error: chainResult.error, results: chainResult.results }
-    ]).map(({ results = [], ...a }) => ({
-      ...a,
-      actionsExecuted: results.length,
-      successfulActions: results.filter((r) => r.success).length,
-      failedActions: results.filter((r) => !r.success).length
-    }));
+    ]).map(({ results = [], ...a }) => {
+      // The action that stopped a failed attempt (fix plan 4.11), so a retry
+      // that failed the same way says so without its whole results array.
+      const failedIndex = a.success ? -1 : results.findLastIndex((r) => !r.success);
+      return {
+        ...a,
+        actionsExecuted: results.length,
+        successfulActions: results.filter((r) => r.success).length,
+        failedActions: results.filter((r) => !r.success).length,
+        ...(failedIndex >= 0 ? {
+          failedAction: { index: failedIndex, type: results[failedIndex].type, error: results[failedIndex].error }
+        } : {})
+      };
+    });
     const intermediateStates = params.captureIntermediateStates ?
       await this.extractIntermediateStates(chainResult.capturedStates || [], params) : [];
 
-    // Get final page content after all actions (reads the post-action live page
-    // captured by ActionExecutor, falling back to a fresh fetch only if missing).
+    // The live page captured by ActionExecutor: after the last action, or
+    // where the chain failed. Never a fresh fetch.
     const finalContent = await this.extractFinalContent(params, chainResult);
 
     // Generate different formats
@@ -583,6 +642,11 @@ export class ScrapeWithActionsTool extends EventEmitter {
       actionResults,
       intermediateStates
     });
+    // Which page the content is: "final" after every action, "failure" where
+    // the chain stopped, "none" when no page could be read.
+    if (content.json) {
+      content.json.contentCapturedAt = !chainResult.finalHtml ? 'none' : chainResult.success ? 'final' : 'failure';
+    }
 
     const executionTime = Date.now() - sessionContext.startTime;
 
@@ -598,7 +662,32 @@ export class ScrapeWithActionsTool extends EventEmitter {
       status: chainResult?.navigationStatus ?? null
     }, { allowEmpty: true, fetcher: browserOptions.stealthMode?.enabled ? 'the stealth browser' : 'the browser' });
 
+    // The initial load is not bounded by browserOptions.timeout: stealth
+    // challenge handling runs after the navigation (fix plan 4.8).
+    const initialMs = chainResult.navigations?.[0]?.ms;
+    const navigationTimeout = browserOptions.timeout || 30000;
+    if (initialMs > navigationTimeout) {
+      warnings.push(
+        `The initial load took ${initialMs} ms, over browserOptions.timeout (${navigationTimeout} ms): ` +
+        'stealth challenge handling runs after the navigation and is not bounded by that timeout.'
+      );
+    }
+
+    // The robots gate's own notices (a respect_robots override, a long
+    // Crawl-delay), which this tool used to drop (fix plan 4.7).
+    for (const warning of chainResult.gateWarnings || []) {
+      if (!warnings.includes(warning)) warnings.push(warning);
+    }
+
     const success = chainResult.success && verdict.success;
+    // attempts[] agrees with the verdict (fix plan 4.10): a chain that ran
+    // every action and ended on a wall did not succeed on that attempt either.
+    const lastAttempt = attempts.at(-1);
+    if (!success && lastAttempt) {
+      lastAttempt.success = false;
+      lastAttempt.error = lastAttempt.error || chainResult.error || verdict.error;
+      if (verdict.blocked) lastAttempt.blocked = verdict.blocked;
+    }
     // continueOnError lets a chain succeed past failed actions; say so where
     // the caller looks first, not only in actionResults (fix plan 1.8).
     const failedIndexes = actionResults.flatMap((r, i) => (r.success ? [] : [i]));
@@ -779,6 +868,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
       recoveryStrategy: result.recoveryStrategy,
       // click/press/select/check/type: whether the action loaded a document.
       navigated: result.navigated,
+      // click/press/select/check: ms waited for the host's Crawl-delay first.
+      pacedMs: result.pacedMs,
       jsResult: result.type === 'executeJavaScript' && result.result ? result.result.result : undefined
     }));
   }
@@ -845,16 +936,18 @@ export class ScrapeWithActionsTool extends EventEmitter {
         options.outputFormat = 'markdown';
       }
 
-      // Prefer the post-action live page HTML captured during action execution.
-      // This ensures the final content reflects clicks/typing/navigation rather
-      // than re-fetching the original (pre-action) URL.
-      const extractResult = chainResult?.finalHtml
-        ? await this.extractContentTool.execute({
-          url: chainResult.finalUrl || params.url,
-          html: chainResult.finalHtml,
-          options
-        })
-        : await this.extractContentTool.execute({ url: params.url, options });
+      // The live page the chain ended on: after its last action, or where it
+      // failed (fix plan 4.1). With no page captured there is nothing to
+      // report, and re-fetching the start URL over plain HTTP would pass off
+      // the pre-action page as the result, so no network call is made.
+      if (!chainResult?.finalHtml) {
+        return { success: false, content: {}, metadata: {} };
+      }
+      const extractResult = await this.extractContentTool.execute({
+        url: chainResult.finalUrl || params.url,
+        html: chainResult.finalHtml,
+        options
+      });
 
       // extractContent never honoured customSelectors, so extractionOptions.
       // selectors only ever surfaced inside captureIntermediateStates. Run them

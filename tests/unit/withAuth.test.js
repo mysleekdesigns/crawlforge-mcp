@@ -550,7 +550,9 @@ test('withAuth: an internal request is never shaped, whatever its size', withTem
   assert.equal(store.list().length, 0, 'nothing stored');
 }));
 
-test('withAuth: an error result and a non-JSON text result are left alone by the seam', withTempStore(async (store) => {
+// Fix plan 4.2: a failure body can carry the whole page a chain failed on, so
+// it is shaped like a success; a non-JSON text result is still left alone.
+test('withAuth: an oversized error body is shaped; a non-JSON text result is left alone', withTempStore(async (store) => {
   const logger = makeFakeLogger();
   const auth = makeFakeAuth({ creditsOk: true, toolCost: 2 });
   const withAuth = makeWithAuth({ authManager: auth, logger });
@@ -558,13 +560,15 @@ test('withAuth: an error result and a non-JSON text result are left alone by the
   const failed = await withAuth('scrape', async () => ({
     content: [{ type: 'text', text: JSON.stringify(bigScrape()) }], isError: true
   }))({ url: 'https://example.com/long', max_inline_chars: 1000 });
-  assert.equal('result_handle' in JSON.parse(failed.content[0].text), false);
+  assert.equal(failed.isError, true);
+  assert.equal(typeof JSON.parse(failed.content[0].text).result_handle, 'string');
+  assert.equal(store.list().length, 1);
 
   const plain = await withAuth('scrape', async () => ({
     content: [{ type: 'text', text: 'x'.repeat(5000) }]
   }))({ url: 'https://example.com/long', max_inline_chars: 1000 });
   assert.equal(plain.content[0].text.length, 5000);
-  assert.equal(store.list().length, 0);
+  assert.equal(store.list().length, 1, 'the plain text was not stored');
 }));
 
 // ── ctx forwarding (MCP SDK v2 calls a tool callback with `(args, ctx)`) ──────

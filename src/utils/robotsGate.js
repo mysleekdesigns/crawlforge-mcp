@@ -427,6 +427,46 @@ export async function browserPreflight(url, options = {}) {
 }
 
 /**
+ * The refusals {@link browserPreflight} would make, asked before a browser
+ * slot is taken (fix plan 4.6): the platform blocklist, reddit.com, and
+ * robots.txt. No throttle and no audit row: the in-slot gate still runs, and
+ * it is the one that waits the host out and records an override. "Respect"
+ * is resolved exactly as robotsPreflight resolves it, so this never refuses
+ * what the in-slot gate would allow. The robots.txt lookup is the same
+ * cached one, so it is not fetched twice.
+ *
+ * @param {string} url
+ * @param {{ respectRobots?: boolean }} [options]
+ * @returns {Promise<void>}
+ * @throws {BlockedHostError|RobotsDisallowedError}
+ */
+export async function browserPreflightCheck(url, options = {}) {
+  try {
+    assertHostAllowed(url);
+    assertNotRedditUrl(url);
+  } catch (error) {
+    if (error?.code === 'HOST_BLOCKED' || error?.code === 'USE_REDDIT_SEARCH') {
+      markPreflightRefusal(error.code);
+    }
+    throw error;
+  }
+  const respect = options.respectRobots === undefined
+    ? config.crawling.respectRobots
+    : options.respectRobots !== false;
+  if (!respect) return;
+  let allowed = true;
+  try {
+    allowed = await checkerFor(resolveUserAgent()).canFetch(url);
+  } catch {
+    // Unreadable robots.txt is not a disallow (see RobotsChecker.canFetch).
+  }
+  if (!allowed) {
+    markPreflightRefusal('ROBOTS_DISALLOWED');
+    throw new RobotsDisallowedError(url);
+  }
+}
+
+/**
  * Wait the page's host out before a browser action that can send a request:
  * a click on a link, a submit, an Enter press, a select or checkbox wired to
  * a load. The browser makes that request the moment the action runs and the
@@ -440,17 +480,17 @@ export async function browserPreflight(url, options = {}) {
  * still takes a slot; overspacing a polite crawl is the safe way to be wrong.
  *
  * @param {string} url the page's current URL
- * @returns {Promise<void>}
+ * @returns {Promise<number>} how long the action waited, in ms (fix plan 4.7)
  */
 export async function paceBrowserAction(url) {
-  if (!/^https?:/i.test(url || '')) return;
+  if (!/^https?:/i.test(url || '')) return 0;
   let crawlDelayMs = 0;
   try {
     crawlDelayMs = (await checkerFor(resolveUserAgent()).fetchCrawlDelay(url)) * 1000;
   } catch {
     // Unreadable robots.txt asks for no delay (see robotsPreflight).
   }
-  await throttleHost(url, { crawlDelayMs });
+  return await throttleHost(url, { crawlDelayMs });
 }
 
 /** Test/diagnostic hook: drop every cached robots.txt. */

@@ -374,3 +374,105 @@ describe('success:false bodies without isError get a hint and are charged nothin
     assert.match(refused.content[0].text, /Next step: robots\.txt on this site disallows/);
   });
 });
+
+// ── fix plan 4.3: a chain that ended on a wall or an HTTP error ─────────────
+describe('scrape_with_actions wall and HTTP-error hints', () => {
+  const chainFailure = (body, params) => {
+    const result = { content: [{ type: 'text', text: JSON.stringify({ success: false, ...body }) }] };
+    appendFallbackHint('scrape_with_actions', result, params);
+    return JSON.parse(result.content[0].text).next_step;
+  };
+  const WAIT_ERROR = 'wait on selector "#results": locator.waitFor: Timeout 5000ms exceeded.';
+
+  test('datadome on camoufox: names the vendor, the other engine, the proxy; never stealth_mode as a step', () => {
+    const hint = chainFailure(
+      { error: WAIT_ERROR, engine: 'camoufox', httpStatus: 403, blocked: { vendor: 'datadome', evidence: 'x' } },
+      { browserOptions: { stealth: true, engine: 'camoufox' } }
+    );
+    assert.match(hint, /datadome bot wall \(HTTP 403\)/);
+    assert.match(hint, /browserOptions\.engine:"chromium"/);
+    assert.match(hint, /proxyRotation/);
+    assert.match(hint, /Do not call stealth_mode/);
+    assert.doesNotMatch(hint, /scrape formats|Check the selector|respect_robots/);
+  });
+
+  test('a non-stealth chain on a wall is told to run with stealth', () => {
+    const hint = chainFailure(
+      { error: WAIT_ERROR, engine: 'chromium', blocked: { vendor: 'cloudflare', evidence: 'x' } },
+      { browserOptions: {} }
+    );
+    assert.match(hint, /cloudflare bot wall/);
+    assert.match(hint, /browserOptions\.stealth:true/);
+    assert.doesNotMatch(hint, /respect_robots|Check the selector/);
+  });
+
+  test('a vendor-less 403 on the last navigation is an http_error', () => {
+    const hint = chainFailure({
+      error: WAIT_ERROR,
+      engine: 'chromium',
+      navigations: [{ url: 'https://a.example/', finalUrl: 'https://a.example/', httpStatus: 403 }]
+    }, {});
+    assert.equal(hint, CLASS_HINTS.http_error('scrape_with_actions', { status: 403, stealth: false, engine: 'chromium' }));
+    assert.match(hint, /HTTP 403/);
+  });
+
+  test('429 and 5xx get their own wording', () => {
+    assert.match(chainFailure({ error: WAIT_ERROR, httpStatus: 429 }, {}), /rate-limiting/);
+    assert.match(chainFailure({ error: WAIT_ERROR, httpStatus: 503 }, {}), /HTTP 503: a server error/);
+  });
+
+  test('a 404 stays not_found', () => {
+    assert.equal(chainFailure({ error: WAIT_ERROR, httpStatus: 404 }, {}), CLASS_HINTS.not_found());
+  });
+
+  test('an SSRF body keeps its class over a wall', () => {
+    const hint = chainFailure({
+      error: 'SSRF Protection: blocked internal address',
+      blocked: { vendor: 'datadome', evidence: 'x' }
+    }, {});
+    assert.equal(hint, CLASS_HINTS.ssrf());
+  });
+
+  test('a selector miss on a 200 page keeps the selector hint', () => {
+    const hint = chainFailure({ error: WAIT_ERROR, httpStatus: 200, navigations: [{ httpStatus: 200 }] }, {});
+    assert.equal(hint, CLASS_HINTS.selector('scrape_with_actions'));
+  });
+
+  test('scrape is unchanged by a blocked body', () => {
+    const result = { content: [{ type: 'text', text: JSON.stringify({ success: false, error: 'fetch failed', httpStatus: 403, blocked: { vendor: 'datadome' } }) }] };
+    appendFallbackHint('scrape', result, { browserOptions: { stealth: true } });
+    assert.equal(JSON.parse(result.content[0].text).next_step, FALLBACK_HINTS.scrape);
+  });
+});
+
+// ── fix plan 4.4: a move onto the site's error page ─────────────────────────
+describe('scrape_with_actions moved_to_error vs robots', () => {
+  const ROBOTS_MOVE = 'Action failed: click on selector "#search": The page moved from https://a.example/ to https://a.example/private/bot, and robots.txt on a.example disallows that path for CrawlForge. The site answered HTTP 418: its own error or bot page.';
+  const hint = (navigations, params = {}) => {
+    const result = { content: [{ type: 'text', text: JSON.stringify({ success: false, error: ROBOTS_MOVE, engine: 'chromium', navigations }) }] };
+    appendFallbackHint('scrape_with_actions', result, params);
+    return JSON.parse(result.content[0].text).next_step;
+  };
+
+  test('an action-triggered move onto a 418 is moved_to_error', () => {
+    const next = hint([
+      { url: 'https://a.example/', finalUrl: 'https://a.example/', httpStatus: 200 },
+      { url: 'https://a.example/private/bot', finalUrl: 'https://a.example/private/bot', httpStatus: 418, trigger: 'click' }
+    ]);
+    assert.equal(next, CLASS_HINTS.moved_to_error('scrape_with_actions', { status: 418, stealth: false, engine: 'chromium' }));
+    assert.match(next, /not a robots rule on the page you asked for/);
+    assert.match(next, /browserOptions\.stealth:true/);
+  });
+
+  test('a refused move onto a 200 page keeps the robots hint', () => {
+    const next = hint([
+      { url: 'https://a.example/', finalUrl: 'https://a.example/', httpStatus: 200 },
+      { url: 'https://a.example/private', finalUrl: 'https://a.example/private', httpStatus: 200, trigger: 'click' }
+    ]);
+    assert.equal(next, CLASS_HINTS.robots('scrape_with_actions'));
+  });
+
+  test('the initial load (no trigger) keeps the robots hint', () => {
+    assert.equal(hint([{ url: 'https://a.example/', finalUrl: 'https://a.example/', httpStatus: 418 }]), CLASS_HINTS.robots('scrape_with_actions'));
+  });
+});
