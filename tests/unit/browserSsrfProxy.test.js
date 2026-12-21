@@ -47,14 +47,18 @@ try {
   await (await chromium.launch()).close();
   hasChromium = true;
 } catch { /* no browser binary — the browser suites skip */ }
-// isAvailable() only proves the npm package loads; the Firefox binary comes
-// from a separate `camoufox fetch` (absent on CI). A launch proves both, as the
+// isAvailable() proves the package loads and the Firefox binary (a separate
+// `camoufox fetch`, absent on CI) is on disk. A launch proves it runs, as the
 // Chromium probe above does.
 let hasCamoufox = false;
 if (hasChromium) {
   try {
-    await (await new CamoufoxAdapter().launch({ headless: true })).close();
-    hasCamoufox = true;
+    const adapter = new CamoufoxAdapter();
+    // Without the binary, launch() starts a download that can reject after the tests end.
+    if (await adapter.isAvailable()) {
+      await (await adapter.launch({ headless: true })).close();
+      hasCamoufox = true;
+    }
   } catch { /* package or binary missing — the camoufox suite skips */ }
 }
 

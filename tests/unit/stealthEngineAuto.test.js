@@ -23,6 +23,9 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // scrapeWithStealth navigates through safeGoto, which blocks loopback. The two
 // tests that drive it use a fake page on 127.0.0.1, so the allowlist is set
@@ -175,6 +178,24 @@ describe('resolveStealthEngine answers for every spelling a tool uses', () => {
     const resolved = await resolveStealthEngine('auto');
     assert.equal(resolved.engine, 'chromium');
     assert.match(resolved.fallbackWarning, /camoufox fetch/);
+  });
+
+  test('checking for a missing Camoufox browser never starts its download', async (t) => {
+    // The real getLaunchPath() does not throw here: it returns a path and
+    // starts a GitHub download in the background.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const binary = path.join(dir, 'camoufox-bin');
+    const getLaunchPath = t.mock.fn(() => binary);
+    t.mock.method(CamoufoxAdapter.prototype, '_load', async () => ({ INSTALL_DIR: dir, getLaunchPath }));
+
+    assert.equal(await new CamoufoxAdapter().isAvailable(), false);
+    assert.equal(getLaunchPath.mock.callCount(), 0);
+
+    fs.writeFileSync(path.join(dir, 'version.json'), '{}');
+    assert.equal(await new CamoufoxAdapter().isAvailable(), false, 'version.json without the binary');
+    fs.writeFileSync(binary, '');
+    assert.equal(await new CamoufoxAdapter().isAvailable(), true);
   });
 });
 
