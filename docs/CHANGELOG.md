@@ -172,6 +172,10 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
 - **A viewport set on a camoufox chain is warned about**: camoufox sizes its
   window from its fingerprint. The MCP schema no longer fills in 1280x720
   before the tool can tell whether the caller set it.
+- **Amazon's 503 "Sorry! Something went wrong!" page is named as an amazon
+  block** (`blocked.vendor: "amazon"`, by its `ref=cs_503_` links on a short
+  page) instead of "Retry later; the server, not the page, failed".
+  crawlforge-extractors 1.18.4.
 
 ## [6.25.1] - 2026-11-12
 
