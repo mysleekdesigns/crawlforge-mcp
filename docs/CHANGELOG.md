@@ -5,6 +5,17 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.26.0] - 2026-12-21
+
+Most of this release is the `scrape_with_actions` fix plan from the
+2026-12-21 live test (54 chains on real sites, 50 defects confirmed).
+
+### Added
+- **`reddit_search` thread mode takes `url` or `id`**: a reddit.com permalink
+  or redd.it link, or the post id (an alias of `link_id`), so a search
+  result's own fields read its thread. A url that names no post is refused.
+  Matches the REST route.
+
 ### Fixed
 - **A truncated result fits in `max_inline_chars`.** The preview took the whole
   budget and the kept fields, the hint and `_cost` came on top, so a
@@ -176,6 +187,13 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   block** (`blocked.vendor: "amazon"`, by its `ref=cs_503_` links on a short
   page) instead of "Retry later; the server, not the page, failed".
   crawlforge-extractors 1.18.4.
+- **A redirect onto another host whose robots.txt disallows the page is
+  `BLOCKED`**, not `ROBOTS_DISALLOWED`. federalregister.gov sends crawlers to
+  unblock.federalregister.gov, whose robots.txt disallows everything, and
+  `respect_robots: false`, the way through the old message named, would only
+  have fetched that wall page. The next step names `stealth_mode`. Same-host
+  redirects and page moves stay `ROBOTS_DISALLOWED`; no outcome or price
+  changes.
 
 ## [6.25.1] - 2026-11-12
 
