@@ -34,6 +34,12 @@
  *
  *   CRAWLFORGE_LIVE=1 node --test --test-force-exit --test-name-pattern='extract_(links|text)' tests/live/actions-embedded-state.live.test.js
  *
+ * The "fix plan 2026-12-21 repro chains" block (SCRAPE_WITH_ACTIONS_FIX_PLAN.md,
+ * Phase 8) re-runs that day's live test chains against what Phases 1 and 3-7
+ * fixed. All MCP, no credits. Run only them with:
+ *
+ *   CRAWLFORGE_LIVE=1 node --test --test-force-exit --test-name-pattern='fix plan 2026-12-21' tests/live/actions-embedded-state.live.test.js
+ *
  * Compliance: every call takes the default robots-respecting path (bing.com's
  * /search is disallowed for CrawlForge, so that case asserts the refusal), the
  * cases run one at a time, and the logins are the sites' published demo
@@ -58,7 +64,7 @@ const SLOW_HOST = 75000;
 
 /** Down, throttled, slow or walled targets: not a regression. */
 const TRANSIENT =
-  /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|\b(403|429|500|502|503|504)\b|too many requests|service unavailable|rate limit|bot wall/i;
+  /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|\b(403|429|500|502|503|504)\b|too many requests|service unavailable|rate limit|bot wall|served a challenge page/i;
 
 /** A JPEG or PNG screenshot that escaped the resource strip (Phase 0.4). */
 const INLINE_SCREENSHOT = /(\/9j\/|iVBORw0KGgo)[A-Za-z0-9+/=]{500,}/;
@@ -89,8 +95,11 @@ async function call(t, name, args, ceilingMs, { skipTargetFailures = true } = {}
 
   // A fetch the target refused, or a chain whose page never loaded, says
   // nothing about the tool. A chain's own action timeouts are not in this set:
-  // they are what several cases assert.
-  const fetchFailure = result.isError && !/robots\.txt/.test(text) && TRANSIENT.test(text);
+  // they are what several cases assert, and their text ("Timeout 3000ms
+  // exceeded") would otherwise match TRANSIENT; a chain whose page failed to
+  // load is caught by pageFailure instead.
+  const actionFailure = /^Action failed:/.test(r?.error || '');
+  const fetchFailure = result.isError && !actionFailure && !/robots\.txt/.test(text) && TRANSIENT.test(text);
   const pageFailure = r?.success === false &&
     (/page\.goto|net::ERR_/.test(r.error || '') || [429, 500, 502, 503, 504].includes(r.httpStatus));
   if (skipTargetFailures && (fetchFailure || pageFailure)) {
@@ -217,6 +226,8 @@ describe('scrape_with_actions + extract_embedded_state, live', { skip: LIVE ? fa
       if (!res) return;
       assert.equal(res.r.success, true, res.r.error);
       assert.match(res.r.content.text, /You logged into a secure area/);
+      assert.match(res.r.finalUrl, /\/secure$/);
+      assert.ok(!res.text.includes('SuperSecretPassword!'), 'the typed password came back (3.1)');
     });
 
     test('a click on a missing selector fails once, inside its timeout (0.1)', async (t) => {
@@ -384,6 +395,315 @@ describe('scrape_with_actions + extract_embedded_state, live', { skip: LIVE ? fa
     });
   });
 
+  // SCRAPE_WITH_ACTIONS_FIX_PLAN.md Phase 8: the 2026-12-21 repro chains,
+  // asserting what Phases 1 and 3-7 fixed. Order matters in the first case:
+  // the stealth chain runs before the plain one in the same server process.
+  describe('scrape_with_actions, fix plan 2026-12-21 repro chains', () => {
+    const Q = 'https://quotes.toscrape.com';
+    const EMAIL = 'ada.lovelace@example.com';
+    const PHONE = '+1 555 123 4567';
+    const QUOTES_LOGIN = {
+      fields: [{ selector: '#username', value: 'tester' }, { selector: '#password', value: 'cf-live-secret-pw' }],
+      submitSelector: 'input[type=submit]'
+    };
+    const swa = (t, args, ceilingMs = 45000) => call(t, 'scrape_with_actions', args, ceilingMs);
+
+    test('quotes /js/: a stealth chain, then a plain one, both click through to page 2 (1.1)', async (t) => {
+      const chain = {
+        url: `${Q}/js/`,
+        formats: ['json'],
+        extractionOptions: { selectors: { next: 'li.next a@href' } },
+        actions: [
+          { type: 'wait', selector: 'li.next a', condition: 'visible' },
+          { type: 'click', selector: 'li.next a' },
+          { type: 'wait', selector: 'li.previous a', condition: 'visible', timeout: 10000 }
+        ]
+      };
+      const stealth = await swa(t, { ...chain, browserOptions: { stealth: true, engine: 'chromium' } }, 60000);
+      if (!stealth) return;
+      if (stealth.r.blocked) return t.skip(`stealth chain walled by ${stealth.r.blocked.vendor}`);
+      const plain = await swa(t, chain);
+      if (!plain) return;
+      for (const [label, res] of [['stealth', stealth], ['plain', plain]]) {
+        assert.equal(res.r.success, true, `${label}: ${res.r.error}`);
+        assert.match(res.r.finalUrl, /\/js\/page\/2\/$/, label);
+        assert.ok(res.r.navigations.some((n) => n.trigger === 'click'), `${label}: no click navigation`);
+      }
+      // The leaked simulator typed about 190 ms per character; a plain type is fast.
+      const typed = await swa(t, {
+        url: `${Q}/login`,
+        actions: [{ type: 'type', selector: '#username', text: 'sixteen-chars-ok' }]
+      });
+      if (!typed) return;
+      assert.equal(typed.r.success, true, typed.r.error);
+      assert.ok(typed.r.actionResults[0].executionTime < 1000, `typing took ${typed.r.actionResults[0].executionTime} ms`);
+    });
+
+    test('Hacker News: the More link reaches page 2; the crawl-delay wait is reported (1.1, 4.7)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://news.ycombinator.com/',
+        formats: ['json'],
+        extractionOptions: { selectors: { more: 'a.morelink@href' } },
+        actions: [{ type: 'wait', duration: 100 }, { type: 'click', selector: 'a.morelink', retries: 0 }]
+      }, SLOW_HOST);
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.match(res.r.finalUrl, /[?&]p=2\b/);
+      const paced = res.r.actionResults.reduce((ms, a) => ms + (a.pacedMs || 0), 0);
+      t.diagnostic(`pacedMs ${paced}`);
+      if (paced > 0) {
+        assert.ok((res.r.warnings || []).some((w) => /crawl delay/.test(w)), 'a paced chain names the crawl delay');
+      }
+    });
+
+    test('the-internet login, wrong password: the reload is a second navigation (1.2)', async (t) => {
+      const res = await swa(t, {
+        url: `${THE_INTERNET}/login`,
+        formats: ['json'],
+        extractionOptions: { selectors: { flash: '#flash' } },
+        actions: [
+          { type: 'type', selector: '#username', text: 'tomsmith' },
+          { type: 'type', selector: '#password', text: 'wrong-password' },
+          { type: 'click', selector: 'button[type=submit]' }
+        ]
+      }, SLOW_HOST);
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.equal(res.r.navigations.length, 2);
+      assert.equal(res.r.navigations[1].trigger, 'click');
+      assert.match(res.r.content.json.extracted.flash, /Your password is invalid/);
+    });
+
+    test('quotes formAutoFill login reaches / with no field values in the result (1.1, 3.1)', async (t) => {
+      const res = await swa(t, {
+        url: `${Q}/login`,
+        formats: ['text'],
+        actions: [{ type: 'wait', duration: 200 }],
+        formAutoFill: QUOTES_LOGIN
+      });
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.equal(res.r.finalUrl, `${Q}/`);
+      assert.match(res.r.content.text, /Logout/);
+      assert.ok(!res.text.includes('cf-live-secret-pw'), 'a formAutoFill value came back');
+    });
+
+    test('quotes formAutoFill login, then a missing wait: the failure shows the page it failed on (4.1)', async (t) => {
+      const res = await swa(t, {
+        url: `${Q}/login`,
+        formats: ['json', 'text'],
+        extractionOptions: { selectors: { logout: 'a[href="/logout"]' } },
+        // In a chain of waits only, formAutoFill goes after the waits (5.8);
+        // the scroll puts the fill first, so the wait fails on the logged-in page.
+        actions: [
+          { type: 'scroll', direction: 'down', amount: 200 },
+          { type: 'wait', selector: '#never-xyz', timeout: 3000, retries: 0 }
+        ],
+        formAutoFill: QUOTES_LOGIN
+      });
+      if (!res) return;
+      assert.equal(res.r.success, false);
+      assert.equal(res.r.finalUrl, `${Q}/`);
+      assert.match(res.r.content.text, /Logout/);
+      assert.match(res.r.content.json.extracted.logout, /Logout/);
+      assert.equal(res.r.content.json.contentCapturedAt, 'failure');
+    });
+
+    test('httpbin form: radio and checkbox state reach selectors; typed text is not echoed (1.3, 3.1)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://httpbin.org/forms/post',
+        formats: ['json'],
+        extractionOptions: {
+          selectors: { sizeChecked: 'input[name=size]:checked@value', toppingChecked: 'input[name=topping]:checked@value' }
+        },
+        actions: [
+          { type: 'type', selector: 'input[name=custname]', text: 'hunter2pass' },
+          { type: 'click', selector: 'input[name=size][value=medium]' },
+          { type: 'click', selector: 'input[name=topping][value=onion]' }
+        ]
+      });
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.deepEqual(res.r.content.json.extracted, { sizeChecked: 'medium', toppingChecked: 'onion' });
+      assert.equal(res.r.actionResults[0].result.typedChars, 11);
+      assert.ok(!res.text.includes('hunter2pass'), 'the typed text came back');
+    });
+
+    test('httpbin form echo: a submitted radio and checkbox reach /post', async (t) => {
+      const res = await swa(t, {
+        url: 'https://httpbin.org/forms/post',
+        formats: ['text'],
+        actions: [
+          { type: 'click', selector: 'input[name=size][value=medium]' },
+          { type: 'click', selector: 'input[name=topping][value=onion]' },
+          { type: 'click', selector: 'form button' },
+          { type: 'wait', selector: 'pre', timeout: 15000 }
+        ]
+      });
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.match(res.r.finalUrl, /\/post$/);
+      assert.match(res.r.content.text, /"size":\s*"medium"/);
+      assert.match(res.r.content.text, /"topping":\s*"onion"/);
+    });
+
+    test('type into an h3 fails fast and names it (3.2)', async (t) => {
+      const res = await swa(t, {
+        url: `${THE_INTERNET}/dropdown`,
+        actions: [{ type: 'type', selector: 'h3', text: 'nope' }]
+      }, SLOW_HOST);
+      if (!res) return;
+      assert.equal(res.r.success, false);
+      const typed = res.r.actionResults[0];
+      assert.match(typed.error, /h3/i);
+      assert.ok(typed.executionTime < 1000, `type took ${typed.executionTime} ms`);
+      // The not_editable step, not the selector or stealth one.
+      assert.match(res.r.next_step || '', /cannot take text/);
+    });
+
+    test('Wikipedia search through a snapshot ref (5.6)', async (t) => {
+      const url = 'https://en.wikipedia.org/wiki/Main_Page';
+      const snap = await swa(t, { url, actions: [{ type: 'snapshot', maxNodes: 20 }] });
+      if (!snap) return;
+      assert.equal(snap.r.success, true, snap.r.error);
+      const line = snap.r.actionResults[0].result.tree.split('\n')
+        .find((l) => /\[(searchbox|combobox|textbox)\] "Search Wikipedia/.test(l));
+      assert.ok(line, 'no search box in the first 20 snapshot nodes');
+      const ref = line.match(/@e\d+/)[0];
+      const res = await swa(t, {
+        url,
+        formats: ['json'],
+        extractionOptions: { selectors: { heading: '#firstHeading' } },
+        actions: [
+          { type: 'snapshot', maxNodes: 20 },
+          { type: 'type', selector: ref, text: 'Ada Lovelace', retries: 0 },
+          { type: 'press', key: 'Enter' },
+          { type: 'wait', selector: '#firstHeading', timeout: 15000 }
+        ]
+      });
+      if (!res) return;
+      if (res.r.success === false && /replaced after the snapshot/.test(res.r.error || '')) {
+        // The plan's other accepted outcome: the stale-ref error, which tells the caller to re-snapshot.
+        assert.match(res.r.next_step || '', /snapshot/);
+        return t.diagnostic(`stale ref ${ref}: ${res.r.error.slice(0, 160)}`);
+      }
+      assert.equal(res.r.success, true, res.r.error);
+      assert.equal(res.r.content.json.extracted.heading, 'Ada Lovelace');
+    });
+
+    for (const [engine, browserOptions] of [
+      ['Chromium', { consent: 'reject' }],
+      ['camoufox', { stealth: true, engine: 'camoufox', consent: 'reject' }]
+    ]) {
+      test(`the Guardian, consent "reject" on ${engine}: the Sourcepoint wall is opted out`, async (t) => {
+        const res = await swa(t, {
+          url: 'https://www.theguardian.com/international',
+          formats: ['json'],
+          extractionOptions: { selectors: { h1: 'h1' }, includeLinks: false },
+          browserOptions,
+          actions: [{ type: 'wait', duration: 500 }]
+        }, 60000);
+        if (!res) return;
+        if (res.r.blocked) return t.skip(`walled by ${res.r.blocked.vendor} on ${res.r.engine}`);
+        assert.equal(res.r.success, true, res.r.error);
+        // Sourcepoint shows the wall by region: none served is not a regression.
+        if (res.r.consent?.action === 'none') return t.skip('no consent wall was served to this IP');
+        assert.match(res.r.consent?.cmp || '', /sourcepoint/i, JSON.stringify(res.r.consent));
+        assert.equal(res.r.consent.action, 'optOut', JSON.stringify(res.r.consent));
+      });
+    }
+
+    test('Amazon search on stealth Chromium returns the results page (site dependent)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://www.amazon.com/s?k=usb+c+cable',
+        formats: ['text'],
+        browserOptions: { stealth: true, engine: 'chromium' },
+        actions: [{ type: 'wait', duration: 1500 }],
+        max_inline_chars: 500000
+      }, 60000);
+      if (!res) return;
+      if (res.r.blocked) return t.skip(`walled by ${res.r.blocked.vendor} on ${res.r.engine}`);
+      assert.equal(res.r.success, true, res.r.error);
+      assert.equal(res.r.navigations[0].httpStatus, 200);
+      assert.ok(res.r.content.text.length > 5000, `${res.r.content.text.length} chars of text`);
+    });
+
+    test('GitHub search: refused by robots.txt before the browser queue (4.6)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://github.com/search?q=crawlforge',
+        actions: [{ type: 'wait', duration: 100 }]
+      }, 5000);
+      if (!res) return;
+      assert.equal(res.isError, true);
+      assert.equal(res.r.success, false);
+      assert.match(res.r.error, /robots\.txt/);
+      assert.equal(res.r.queued_ms, 0);
+    });
+
+    test('executeJavaScript: refused before the queue, with no page load and the do-not-retry step (1.7, 4.6)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://example.com/',
+        actions: [{ type: 'executeJavaScript', script: 'document.title' }]
+      }, 5000);
+      if (!res) return;
+      assert.equal(res.r.success, false);
+      assert.equal(res.r.queued_ms, 0);
+      assert.ok(!res.r.screenshots?.length, 'an error screenshot was taken');
+      assert.ok(!res.r.navigations?.length, 'the page was loaded');
+      assert.match(res.r.next_step, /turned off on this server/);
+    });
+
+    test('redact_pii on the httpbin form: no raw email or phone inline or through read_result (3.3)', async (t) => {
+      const res = await swa(t, {
+        url: 'https://httpbin.org/forms/post',
+        formats: ['json'],
+        extractionOptions: {
+          selectors: { email: 'input[name=custemail]@value', tel: 'input[name=custtel]@value', comments: 'textarea@value' }
+        },
+        actions: [
+          { type: 'type', selector: 'input[name=custemail]', text: EMAIL },
+          { type: 'type', selector: 'input[name=custtel]', text: PHONE },
+          { type: 'type', selector: 'textarea[name=comments]', text: `call ${PHONE} or mail ${EMAIL}` }
+        ],
+        redact_pii: true,
+        max_inline_chars: 1000
+      });
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.ok(res.r.redaction?.count > 0, 'nothing was redacted');
+      const leaks = (text) => [EMAIL, PHONE].filter((v) => text.includes(v));
+      assert.deepEqual(leaks(res.text), [], 'inline');
+      if (!res.r.result_handle) return;
+      for (const path of ['content.json', 'actionResults']) {
+        const read = await call(t, 'read_result', { handle: res.r.result_handle, operation: 'json_path', path }, 15000);
+        if (!read) return;
+        assert.equal(read.isError, false, read.text.slice(0, 200));
+        assert.deepEqual(leaks(read.text), [], `read_result ${path}`);
+      }
+    });
+
+    test('quotes /scroll at max_inline_chars 3000: the response fits, navigations stay inline (6.1)', async (t) => {
+      const res = await swa(t, {
+        url: `${Q}/scroll`,
+        actions: [
+          { type: 'scroll', direction: 'down', amount: 3000 }, { type: 'wait', duration: 1200 },
+          { type: 'scroll', direction: 'down', amount: 3000 }, { type: 'wait', duration: 1200 }
+        ],
+        max_inline_chars: 3000
+      });
+      if (!res) return;
+      assert.equal(res.r.success, true, res.r.error);
+      assert.ok(res.text.length <= 3000, `${res.text.length} chars sent`);
+      assert.equal(res.r.truncated, true);
+      assert.ok(Array.isArray(res.r.navigations), 'navigations not inline');
+      assert.ok(Array.isArray(res.r.actionResults), 'actionResults not inline');
+      const read = await call(t, 'read_result', { handle: res.r.result_handle, operation: 'json_path', path: 'navigations' }, 15000);
+      if (!read) return;
+      assert.equal(read.isError, false, read.text.slice(0, 200));
+      assert.deepEqual(read.r.value, res.r.navigations);
+    });
+  });
+
   describe('extract_embedded_state', () => {
     // keys_only keeps each response small; `found` is the assertion.
     const CASES = [
@@ -469,7 +789,8 @@ describe('scrape_with_actions + extract_embedded_state, live', { skip: LIVE ? fa
       // example.com's page has had no <a> since 2026-10 at the latest: an
       // empty links array is the right answer there.
       ['example.com', { url: 'https://example.com/' }, 30000, expectPage(0)],
-      ['wikipedia', { url: 'https://en.wikipedia.org/wiki/Web_scraping' }, 30000, expectPage(1)],
+      // Its 341 links (2026-12) are over the 40,000-char default inline limit.
+      ['wikipedia', { url: 'https://en.wikipedia.org/wiki/Web_scraping', max_inline_chars: 200000 }, 30000, expectPage(1)],
       ['bbc news', { url: 'https://www.bbc.com/news' }, 30000, expectPage(1)],
       // walmart answered this network a 444 F5 page before (E1) and a 200
       // since, so the block is never required: content, or a named wall.
