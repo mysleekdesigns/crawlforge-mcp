@@ -3614,14 +3614,16 @@ export class CamoufoxAdapter extends BrowserEngine {
     try {
       const camoufox = await this._load();
       // The npm package ships without the Firefox binary, which comes from a
-      // separate `npx camoufox fetch`. getLaunchPath() throws when it is
-      // missing, and "auto" must then pick Chromium, not fail at launch.
+      // separate `npx camoufox fetch`. When it is missing, "auto" must pick
+      // Chromium, not fail at launch. Look on disk before getLaunchPath():
+      // with no browser there it does not throw, it starts a download whose
+      // rejection nothing handles (GitHub's rate limit is enough to cause one).
       try {
-        camoufox.getLaunchPath();
+        if (!fs.existsSync(path.join(camoufox.INSTALL_DIR, 'version.json'))) return false;
+        return fs.existsSync(camoufox.getLaunchPath());
       } catch {
         return false;
       }
-      return true;
     } catch (err) {
       if (this._isNotInstalled(err)) {
         return false;
