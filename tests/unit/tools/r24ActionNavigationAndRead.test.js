@@ -158,6 +158,21 @@ describe('2.4 — a click or submit that loads another page is a reported naviga
     assert.equal(result.results[0].navigated, true);
   });
 
+  test('a formAutoFill login carries no typed value in actionResults (fix plan 3.1)', async () => {
+    const tool = new ScrapeWithActionsTool({ actionExecutor: executor, extractContentTool, enableLogging: false });
+    const result = await tool.execute({
+      url: `${BASE}/login`,
+      actions: [{ type: 'wait', duration: 50 }],
+      formAutoFill: { fields: [{ selector: 'input[name=user]', value: 'alice-secret-42' }], submitSelector: '#signin' },
+      formats: ['text']
+    });
+
+    assert.equal(result.success, true, result.error);
+    const typed = result.actionResults.find((r) => r.type === 'type');
+    assert.equal(typed.result.typedChars, 'alice-secret-42'.length);
+    assert.doesNotMatch(JSON.stringify(result.actionResults), /alice-secret-42/);
+  });
+
   test('pushState and a hash link load no document', async () => {
     const result = await executor.executeActionChain(`${BASE}/login`, {
       actions: [click('#push'), click('#hash')]

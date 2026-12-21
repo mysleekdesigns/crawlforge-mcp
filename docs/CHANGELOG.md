@@ -40,6 +40,22 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
 - **A chain that succeeds past failed actions says so in `warnings`**, naming
   up to five `actionResults` indexes.
 
+### Changed
+- **`type` results report `typedChars` instead of the typed text**, in
+  `scrape_with_actions` and `browser_session`, so a password no longer comes
+  back in every result or sits in the result store.
+- **`type` fails on an element that cannot take text** (a heading, a link, a
+  disabled or read-only field) with an error naming the element, instead of
+  reporting success and typing nothing. No recovery retry is attempted, and the
+  next step points at a snapshot ref, never at `stealth_mode`.
+- **`redact_pii` covers the whole result on MCP**, as it already did over
+  REST: every string leaf is scanned (link texts, metadata, LLM-extracted
+  JSON, `content.json`, `actionResults`, `intermediateStates`), while URLs,
+  `finalUrl`, links, handles, base64 data and the server's own `_cost`/`cache`
+  blocks are left intact. The model pass (PERSON/LOCATION) still reads only
+  the main page text and says so in `warnings`.
+- **`browser_session` takes `redact_pii`** on `snapshot`, `act` and `read`.
+
 ## [6.25.1] - 2026-11-12
 
 ### Fixed

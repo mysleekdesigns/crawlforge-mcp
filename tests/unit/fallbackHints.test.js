@@ -261,6 +261,14 @@ describe('error-class hints', () => {
     assert.equal(classifyError({ error: 'Action failed: locator.waitFor: Timeout 1500ms exceeded.' }, '').cls, 'selector');
   });
 
+  test('type on a heading is a not_editable class, never stealth_mode (fix plan 3.2)', () => {
+    const err = 'Action failed: type on "h3": the element is a <h3>, not a text field. Take a snapshot and use a [textbox]/[searchbox] ref, or use click/select';
+    const hint = hintOf('scrape_with_actions', textError(JSON.stringify({ success: false, error: err })));
+    assert.equal(hint, CLASS_HINTS.not_editable('scrape_with_actions'));
+    assert.match(hint, /do not retry it or switch to stealth_mode/);
+    assert.equal(hintOf('browser_session', textError(err)), CLASS_HINTS.not_editable('browser_session'));
+  });
+
   test('the disabled executeJavaScript says do not retry, on both browser tools (fix plan 1.7)', () => {
     const msg = 'JavaScript execution is disabled for security reasons. Set ALLOW_JAVASCRIPT_EXECUTION=true to enable.';
     for (const tool of ['scrape_with_actions', 'browser_session']) {

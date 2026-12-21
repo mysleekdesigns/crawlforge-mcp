@@ -996,7 +996,7 @@ registerToolIfEnabled("scrape_with_actions", {
     actions: z.array(z.object({
       type: z.enum(['snapshot', 'wait', 'click', 'type', 'press', 'scroll', 'screenshot', 'executeJavaScript', 'select', 'hover', 'navigate']).describe("executeJavaScript is disabled unless the server runs with ALLOW_JAVASCRIPT_EXECUTION=true; on the hosted API it is refused."),
       selector: z.string().optional().describe("A CSS selector, or a ref from an earlier snapshot action in this chain (@e1, including elements inside shadow roots and iframes)"),
-      text: z.string().optional(),
+      text: z.string().optional().describe("type: the text to enter. The element must take text (an input, textarea, contenteditable element or textbox); a heading, a link, or a disabled or read-only field fails the action. The result reports typedChars, never the text"),
       key: z.string().optional(),
       script: z.string().optional(),
       timeout: z.number().optional(),
@@ -1133,7 +1133,9 @@ registerToolIfEnabled("browser_session", {
     format: z.enum(["png", "jpeg"]).default("png").describe("screenshot: image format"),
     quality: z.number().min(0).max(100).default(80).describe("screenshot: JPEG quality"),
     selector: z.string().optional().describe("screenshot: capture just this element (a ref like \"@e2\" works)"),
-    ...MAX_INLINE_CHARS_PARAM
+    ...MAX_INLINE_CHARS_PARAM,
+    // snapshot, act and read only: the operations that return page content.
+    ...REDACT_PII_PARAM
   }
 }, withAuth("browser_session", async (params) => {
   try {

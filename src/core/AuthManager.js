@@ -657,7 +657,10 @@ class AuthManager {
         ['close', 1],
         ['list', 1]
       ]);
-      if (operationCosts.has(params?.operation)) return operationCosts.get(params.operation);
+      // redact_pii's model pass applies to snapshot, act and read (fix plan 3.4).
+      if (operationCosts.has(params?.operation)) {
+        return operationCosts.get(params.operation) + redactionSurcharge(tool, params);
+      }
     }
 
     // localize_search with a query runs a real web search through the same

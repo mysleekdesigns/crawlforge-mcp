@@ -5,7 +5,7 @@
  *
  * Contract under test:
  *  - the parameter resolves to the two passes: regex always, model opt-in
- *  - every one of the nine tools' text paths is reached
+ *  - every one of the ten tools' text paths is reached
  *  - the stored-then-read_result path is redacted (the hole this closes)
  *  - the model identifies spans and never rewrites text (G3)
  *  - model mode with no LLM route charges nothing extra (G4)
@@ -159,10 +159,12 @@ test('the regex pass is free; the model pass adds 3 once per call', () => {
 
 test('getToolCost carries the surcharge on every redaction tool', () => {
   for (const tool of Object.keys(REDACTION_TOOLS)) {
-    const base = AuthManager.getToolCost(tool, {});
-    assert.equal(AuthManager.getToolCost(tool, { redact_pii: true }), base, `${tool} fast is free`);
+    // browser_session redacts its content operations only (fix plan 3.4).
+    const op = tool === 'browser_session' ? { operation: 'read' } : {};
+    const base = AuthManager.getToolCost(tool, op);
+    assert.equal(AuthManager.getToolCost(tool, { ...op, redact_pii: true }), base, `${tool} fast is free`);
     assert.equal(
-      AuthManager.getToolCost(tool, { redact_pii: { mode: 'model' } }),
+      AuthManager.getToolCost(tool, { ...op, redact_pii: { mode: 'model' } }),
       base + REDACT_PII_MODEL_CREDITS,
       `${tool} model adds ${REDACT_PII_MODEL_CREDITS}`
     );
@@ -185,7 +187,7 @@ test('collectTexts walks dotted paths and [] array segments', () => {
   assert.deepEqual(collectTexts({ results: 'nope' }, ['results[].snippet']), []);
 });
 
-test('every one of the nine tools redacts its own text shape', async () => {
+test('every one of the ten tools redacts its own text shape', async () => {
   const shapes = {
     scrape: [{ content: { markdown: EMAIL_TEXT, rawHtml: EMAIL_TEXT } }, (r) => [r.content.markdown, r.content.rawHtml]],
     extract_content: [{ content: { text: EMAIL_TEXT }, readability: { textContent: EMAIL_TEXT } }, (r) => [r.content.text, r.readability.textContent]],
@@ -195,12 +197,14 @@ test('every one of the nine tools redacts its own text shape', async () => {
     stealth_mode: [{ content: { markdown: EMAIL_TEXT } }, (r) => [r.content.markdown]],
     scrape_with_actions: [{ content: { html: EMAIL_TEXT } }, (r) => [r.content.html]],
     process_document: [{ content: { text: EMAIL_TEXT } }, (r) => [r.content.text]],
-    search_web: [{ results: [{ snippet: EMAIL_TEXT, htmlSnippet: EMAIL_TEXT }] }, (r) => [r.results[0].snippet, r.results[0].htmlSnippet]]
+    search_web: [{ results: [{ snippet: EMAIL_TEXT, htmlSnippet: EMAIL_TEXT }] }, (r) => [r.results[0].snippet, r.results[0].htmlSnippet]],
+    browser_session: [{ content: { markdown: EMAIL_TEXT } }, (r) => [r.content.markdown]]
   };
+  const paramsFor = (tool) => (tool === 'browser_session' ? { operation: 'read', redact_pii: true } : { redact_pii: true });
   assert.deepEqual(Object.keys(shapes).sort(), Object.keys(REDACTION_TOOLS).sort());
 
   for (const [tool, [result, read]] of Object.entries(shapes)) {
-    const outcome = await applyRedaction(tool, result, { redact_pii: true });
+    const outcome = await applyRedaction(tool, result, paramsFor(tool));
     assert.equal(outcome.redacted, true, tool);
     for (const value of read(result)) {
       assert.ok(!value.includes('dana@example.com'), `${tool} left an email behind: ${value}`);
@@ -460,4 +464,115 @@ test('redaction warns that query-format offsets index the pre-redaction text', a
   await applyRedaction('scrape', result, { redact_pii: true });
   assert.ok(result.content.highlights[0].text.includes('<EMAIL>'));
   assert.match(result.warnings.join(' '), /offsets index the text as it was before redaction/);
+});
+
+// ── Fix plan 3.3: the regex pass walks every string leaf ─────────────────────
+
+const PLANTED_EMAIL = 'ada@example.com';
+const PLANTED_PHONE = '+1 555 123 4567';
+const PNG_BASE64 = 'iVBORw0KGgo' + 'A'.repeat(300) + '5551234567==';
+
+/** A scrape_with_actions result in the default json shape, with PII planted off the old path list. */
+function actionsResult() {
+  return {
+    success: true,
+    url: 'https://example.com/form?email=ada@example.com',
+    finalUrl: 'https://example.com/done?phone=+15551234567',
+    content: {
+      json: {
+        extracted: { contact: `Mail ${PLANTED_EMAIL}`, phones: [`Call ${PLANTED_PHONE}`] },
+        finalContent: { text: `Thanks ${PLANTED_EMAIL}, we will call ${PLANTED_PHONE}.` },
+        metadata: { description: `Contact ${PLANTED_EMAIL}` }
+      }
+    },
+    actionResults: [{ type: 'click', success: true, result: { selector: '#go', note: `sent to ${PLANTED_EMAIL}` } }],
+    intermediateStates: [{ url: 'https://example.com/step', content: { json: { links: [{ href: 'mailto:x', text: `Write ${PLANTED_EMAIL}` }] } } }],
+    result_handle: 'res_ada@example.com',
+    screenshot: { data: PNG_BASE64, uri: `data:image/png;base64,${PNG_BASE64}` },
+    _cost: { credits: 5, note: PLANTED_EMAIL }
+  };
+}
+
+test('scrape_with_actions: every string leaf is redacted, addresses and binaries are not (fix plan 3.3)', async () => {
+  const result = actionsResult();
+  const before = structuredClone(result);
+  await applyRedaction('scrape_with_actions', result, { redact_pii: true });
+
+  const json = result.content.json;
+  for (const text of [json.extracted.contact, json.extracted.phones[0], json.finalContent.text, json.metadata.description,
+    result.actionResults[0].result.note, result.intermediateStates[0].content.json.links[0].text]) {
+    assert.doesNotMatch(text, /ada@example\.com|555 123 4567/, text);
+  }
+  // Planted: 5 emails and 2 phones in page-derived fields.
+  assert.equal(result.redaction.count, 7, JSON.stringify(result.redaction));
+  assert.deepEqual(result.redaction.entities, { EMAIL: 5, PHONE: 2 });
+
+  // Byte-identical: the request's own addresses, the handle, binaries, the cost block.
+  assert.equal(result.url, before.url);
+  assert.equal(result.finalUrl, before.finalUrl);
+  assert.equal(result.intermediateStates[0].url, before.intermediateStates[0].url);
+  assert.equal(result.intermediateStates[0].content.json.links[0].href, 'mailto:x');
+  assert.equal(result.result_handle, before.result_handle);
+  assert.equal(result.screenshot.data, PNG_BASE64);
+  assert.equal(result.screenshot.uri, before.screenshot.uri);
+  assert.deepEqual(result._cost, before._cost);
+});
+
+test('scrape, batch_scrape and stealth_mode: links, metadata and json are redacted too', async () => {
+  const scrape = { content: { json: { owner: PLANTED_EMAIL }, links: [{ href: 'https://a.example/', text: PLANTED_EMAIL }] }, metadata: { author: PLANTED_EMAIL } };
+  await applyRedaction('scrape', scrape, { redact_pii: true });
+  assert.equal(scrape.redaction.count, 3);
+  assert.equal(scrape.content.links[0].href, 'https://a.example/');
+
+  const batch = { results: [{ url: 'https://b.example/', content: { json: { a: PLANTED_EMAIL }, rawHtml: `<p>${PLANTED_PHONE}</p>` } }] };
+  await applyRedaction('batch_scrape', batch, { redact_pii: true });
+  assert.equal(batch.redaction.count, 2);
+  assert.equal(batch.results[0].url, 'https://b.example/');
+
+  const stealth = { content: { links: [{ text: PLANTED_EMAIL }] }, metadata: { title: PLANTED_PHONE } };
+  await applyRedaction('stealth_mode', stealth, { redact_pii: true });
+  assert.equal(stealth.redaction.count, 2);
+});
+
+test('model mode reads only the primary text paths, bounded, and says so', async () => {
+  const result = actionsResult();
+  const seen = [];
+  const complete = async (prompt) => { seen.push(prompt); return { text: 'NONE' }; };
+  await applyRedaction('scrape_with_actions', result, { redact_pii: { mode: 'model' } }, { complete });
+
+  // Only content.json.finalContent.text exists among the primary paths here.
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /Thanks <EMAIL>/, 'the model read the regex-redacted final text');
+  assert.ok(result.warnings.some((w) => /main page text only/.test(w)), JSON.stringify(result.warnings));
+});
+
+// ── Fix plan 3.4: browser_session, content operations only ──────────────────
+
+test('browser_session: read, snapshot and act are redacted; open is untouched with no block', async () => {
+  const read = { content: { markdown: EMAIL_TEXT }, url: 'https://example.com/?e=dana@example.com' };
+  assert.equal((await applyRedaction('browser_session', read, { operation: 'read', redact_pii: true })).redacted, true);
+  assert.doesNotMatch(read.content.markdown, /dana@example\.com/);
+  assert.equal(read.url, 'https://example.com/?e=dana@example.com');
+  assert.equal(read.redaction.count, 2);
+
+  const snapshot = { snapshot: { tree: '@e1 [link] "dana@example.com"' } };
+  await applyRedaction('browser_session', snapshot, { operation: 'snapshot', redact_pii: true });
+  assert.equal(snapshot.snapshot.tree, '@e1 [link] "<EMAIL>"');
+
+  const act = { actionResults: [{ result: { note: EMAIL_TEXT } }] };
+  await applyRedaction('browser_session', act, { operation: 'act', redact_pii: true });
+  assert.doesNotMatch(act.actionResults[0].result.note, /dana@example\.com/);
+
+  const open = { session_id: 'sess_1', note: EMAIL_TEXT };
+  const outcome = await applyRedaction('browser_session', open, { operation: 'open', redact_pii: true });
+  assert.equal(outcome.redacted, false);
+  assert.equal(open.note, EMAIL_TEXT);
+  assert.equal(open.redaction, undefined);
+});
+
+test('browser_session: model surcharge 0 for open, 3 for read', () => {
+  const model = { redact_pii: { mode: 'model' } };
+  assert.equal(redactionSurcharge('browser_session', { operation: 'open', ...model }), 0);
+  assert.equal(redactionSurcharge('browser_session', { operation: 'close', ...model }), 0);
+  assert.equal(redactionSurcharge('browser_session', { operation: 'read', ...model }), REDACT_PII_MODEL_CREDITS);
 });

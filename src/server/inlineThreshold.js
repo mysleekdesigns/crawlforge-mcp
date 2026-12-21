@@ -28,7 +28,7 @@ export const MAX_INLINE_CHARS_PARAM = {
  * extract_embedded_state has a shape of its own (shapeEmbeddedState below).
  */
 /** The browser_session operations that hand back content worth shaping. */
-const BROWSER_SESSION_CONTENT_OPERATIONS = new Set(['snapshot', 'act', 'read']);
+export const BROWSER_SESSION_CONTENT_OPERATIONS = new Set(['snapshot', 'act', 'read']);
 
 /**
  * The track_changes operations that return a list, a report or a diff; the

@@ -89,6 +89,14 @@ async function readFormValues(page) {
   }
 }
 
+/** `type` on an element that cannot take text (a heading, a link, a disabled or read-only field). */
+export class NotEditableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'NotEditableError';
+  }
+}
+
 const DETACHED_ERROR = /detached from the DOM|not attached to the DOM/i;
 // The selectors a snapshot ref resolves to: `aria-ref=f1e6` from the native
 // snapshot, `[data-cf-ref="e1"]` from the walk (quotes may come escaped).
@@ -1326,6 +1334,28 @@ export class ActionExecutor extends EventEmitter {
     // Human-paced typing only on a page opened in stealth.
     const humanBehaviorSimulator = this.humanSimulatorFor(page);
 
+    // Typing into a heading or a link "succeeded" and typed nothing (live
+    // test 2026-12-21). isEditable throws for an element that cannot take
+    // text and is false for a disabled or read-only field; a timeout is a
+    // missing element and keeps its own error.
+    let editable;
+    try {
+      editable = await locator.isEditable({ timeout });
+    } catch (error) {
+      if (/Timeout \d+ ?ms exceeded/i.test(error?.message)) throw error;
+      editable = false;
+    }
+    if (!editable) {
+      const kind = await locator
+        .evaluate((el) => (el.disabled ? 'a disabled ' : el.readOnly ? 'a read-only ' : 'a ') + `<${el.localName}>`,
+          undefined, { timeout: Math.min(timeout, 2000) })
+        .catch(() => 'an element');
+      throw new NotEditableError(
+        `type on "${action.selector}": the element is ${kind}, not a text field. ` +
+        'Take a snapshot and use a [textbox]/[searchbox] ref, or use click/select'
+      );
+    }
+
     if (action.clear) {
       await locator.selectText({ timeout });
       await locator.press('Delete', { timeout });
@@ -1341,9 +1371,11 @@ export class ActionExecutor extends EventEmitter {
       await locator.pressSequentially(action.text, { delay: action.delay, timeout });
     }
     
+    // The count, never the text: a password typed here would otherwise come
+    // back in every result and sit in the result store for an hour.
     return {
       selector: action.selector,
-      text: action.text,
+      typedChars: action.text.length,
       cleared: action.clear
     };
   }
@@ -2045,6 +2077,11 @@ export class ActionExecutor extends EventEmitter {
     // strategy here can find it again. Re-snapshotting is the caller's job:
     // fail the action now rather than spend the recovery budget on it.
     if (error?.name === 'StaleRefError') {
+      return { success: false };
+    }
+    // Likewise an element that cannot take text: the type strategy would
+    // type into the same heading again and report it recovered.
+    if (error?.name === 'NotEditableError') {
       return { success: false };
     }
 

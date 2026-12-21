@@ -35,7 +35,7 @@ import { isInternalRequest, pageCacheSummary, reportedActualCost, requestContext
 import { appendFallbackHint } from './fallbackHints.js';
 import { failure, normalizeErrorResult } from './errorText.js';
 import { CACHE_BLOCK_RESERVE, COST_BLOCK_RESERVE, INLINE_THRESHOLD_TOOLS, applyInlineThreshold } from './inlineThreshold.js';
-import { REDACTION_TOOLS, redactionSurcharge, runRedactionStage } from './redaction.js';
+import { redactionApplies, redactionSurcharge, runRedactionStage } from './redaction.js';
 import { getResultStore } from '../core/ResultStore.js';
 import { canonicalUrl } from '../utils/canonicalUrl.js';
 
@@ -224,7 +224,7 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // stored — and what read_result later serves — is already redacted.
         // Internal (website REST proxy) requests are redacted too: the text
         // is the same text, and the website has no copy of it to scrub.
-        if (!isErrorResult && toolName in REDACTION_TOOLS) {
+        if (!isErrorResult && redactionApplies(toolName, params)) {
           try {
             redactionModelRan = await redactResult(toolName, result, params, mcpServer);
           } catch {
