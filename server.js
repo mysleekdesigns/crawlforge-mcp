@@ -114,7 +114,7 @@ if (configErrors.length > 0 && config.server.nodeEnv === 'production') {
 // Create the server
 const server = new McpServer({
   name: "crawlforge",
-  version: "6.25.1",
+  version: "6.26.0",
   description: "Production-ready MCP server with 31 web scraping, crawling, and content processing tools. Features MCP Resources (crawlforge://), Prompts, Sampling fallback, Elicitation, stealth browsing, stateful browser sessions with element refs, deep research, structured extraction, embedded JavaScript state extraction, real Google SERP rank tracking, Reddit search via community archives, change tracking, local-LLM extraction via Ollama, unified multi-format scrape, and autonomous agent tool.",
   homepage: "https://www.crawlforge.dev",
   icon: "https://www.crawlforge.dev/icon.png",
@@ -996,10 +996,10 @@ registerToolIfEnabled("scrape_with_actions", {
     actions: z.array(z.object({
       type: z.enum(['snapshot', 'wait', 'click', 'type', 'press', 'scroll', 'screenshot', 'executeJavaScript', 'select', 'hover', 'navigate']).describe("executeJavaScript is disabled unless the server runs with ALLOW_JAVASCRIPT_EXECUTION=true; on the hosted API it is refused."),
       selector: z.string().optional().describe("A CSS selector, or a ref from an earlier snapshot action in this chain (@e1, including elements inside shadow roots and iframes)"),
-      text: z.string().optional(),
+      text: z.string().optional().describe("type: the text to enter. The element must take text (an input, textarea, contenteditable element or textbox); a heading, a link, or a disabled or read-only field fails the action. The result reports typedChars, never the text"),
       key: z.string().optional(),
       script: z.string().optional(),
-      timeout: z.number().optional(),
+      timeout: z.number().optional().describe("This action's timeout in ms; defaults to browserOptions.timeout and is never longer than it. A click, press, select or check reports in actionResults[].navigated whether it loaded a page"),
       description: z.string().optional(),
       continueOnError: z.boolean().optional(),
       retries: z.number().min(0).max(5).optional(),
@@ -1042,7 +1042,7 @@ registerToolIfEnabled("scrape_with_actions", {
       url: z.string().url().optional().describe("navigate: URL to navigate to — goes through the same SSRF and robots.txt gate as the initial URL"),
       waitUntil: z.enum(['load', 'domcontentloaded', 'networkidle', 'commit']).optional().describe("navigate: when to consider navigation complete")
     })).min(1).max(20).describe("Browser actions to perform before scraping"),
-    formats: z.array(z.enum(['markdown', 'html', 'json', 'text'])).default(['json']).describe("Output formats for scraped content. For an image, add a {type:\"screenshot\"} action where you want it taken."),
+    formats: z.array(z.enum(['markdown', 'html', 'json', 'text'])).default(['json']).describe("Output formats for scraped content. Same-origin and about:blank frames are read into text (each frame's text under a [frame: url] line), markdown and extractionOptions.selectors; cross-origin frames are not, and html is the main document only. For an image, add a {type:\"screenshot\"} action where you want it taken."),
     captureIntermediateStates: z.boolean().default(false).describe("Capture page state after each action: intermediateStates[] gets one entry per action (capturePoint is the action's 1-based position) with the url, title and the requested formats at that point"),
     formAutoFill: z.object({
       fields: z.array(z.object({
@@ -1053,13 +1053,15 @@ registerToolIfEnabled("scrape_with_actions", {
       })),
       submitSelector: z.string().optional(),
       waitAfterSubmit: z.number().min(0).max(30000).default(2000)
-    }).optional().describe("Form auto-fill configuration"),
+    }).optional().describe("Form auto-fill configuration. The fills, then the submitSelector click and its wait, run after the chain's leading wait actions and before its first other action (after every action when the chain is waits only)."),
     browserOptions: z.object({
       headless: z.boolean().default(true),
       userAgent: z.string().optional(),
-      viewportWidth: z.number().min(800).max(1920).default(1280),
-      viewportHeight: z.number().min(600).max(1080).default(720),
-      timeout: z.number().min(10000).max(120000).default(30000),
+      // No .default() here: the tool fills in 1280x720 after it has seen
+      // whether the caller set a viewport, which camoufox ignores (fix plan 5.9).
+      viewportWidth: z.number().min(800).max(1920).optional().describe("Viewport width in px (default 1280). Chromium only: camoufox sizes its window from its fingerprint, and a chain that sets this on camoufox gets a warning"),
+      viewportHeight: z.number().min(600).max(1080).optional().describe("Viewport height in px (default 720). Chromium only, as viewportWidth"),
+      timeout: z.number().min(10000).max(120000).default(30000).describe("Navigation timeout in ms, and the default and ceiling for each action's timeout"),
       stealth: z.boolean().default(false).describe("Run the action chain in the stealth browser (randomized fingerprint, WebRTC/canvas spoofing) instead of the standard browser pool. Renders JavaScript; it does not solve challenges."),
       engine: z.enum(["auto", "chromium", "camoufox", "playwright"]).default("auto").describe("Stealth engine for the chain, with stealth:true. \"auto\" (default) runs camoufox when it is installed and Chromium otherwise; the result's `engine` says which ran. \"camoufox\" is Firefox-based with a higher anti-detect score; \"chromium\" (= \"playwright\") forces Chromium. Refused without stealth:true, where the browser is always Chromium."),
       consent: z.enum(["off", "reject", "accept"]).default("off").describe("Cookie/consent banner handling, using DuckDuckGo autoconsent's rules for known consent platforms (OneTrust, Sourcepoint, Didomi ...). \"reject\" declines non-essential cookies and \"accept\" accepts them, once after the initial page load and again after each navigate action, for at most 2s each; the result's `consent` ({cmp, action, ms}) and each navigate result say what was found and done. A banner no rule matches is left in place (action \"none\") and never fails the chain. Default \"off\": the page is left as it loads, so a chain that clicks the banner itself works unchanged."),
@@ -1070,13 +1072,16 @@ registerToolIfEnabled("scrape_with_actions", {
       }).optional().describe("Route a stealth chain through your own proxies; requires stealth:true and the Chromium engine, and is refused without stealth or on camoufox (including \"auto\" when it resolves to camoufox), which shares one launch-time proxy across calls. Each entry is a proxy URL — \"http://user:pass@host:port\" (percent-encode a password containing @ : or /), or a bare \"host:port\" for an unauthenticated HTTP proxy; http, https, socks4 and socks5 are accepted. rotationInterval is the minimum ms on one proxy before the list advances. A proxy on a loopback, link-local or cloud-metadata address is refused, and credentials are removed from the result. Cloudflare scores the IP before it serves a challenge, so a residential proxy is what gets past a block that no fingerprint fixes. CrawlForge supplies no proxies.")
     }).optional().describe("Browser configuration options"),
     extractionOptions: z.object({
-      selectors: z.record(z.string()).optional(),
+      selectors: z.record(z.union([
+        z.string(),
+        z.object({ selector: z.string(), multiple: z.boolean().optional() })
+      ])).optional(),
       includeMetadata: z.boolean().default(true),
       includeLinks: z.boolean().default(true),
       includeImages: z.boolean().default(true)
-    }).optional().describe("Content extraction options. selectors results are returned as content.json.extracted, so include \"json\" in formats when passing selectors — without it the extraction is not part of the response. Append @attr to a selector to read an attribute instead of the text (\"a.next@href\"); @value on an input, textarea or select reads what it holds after the actions (typed or selected), and any other @attr reads the attribute as written in the page's HTML."),
-    continueOnActionError: z.boolean().default(false).describe("Continue executing actions if one fails"),
-    maxRetries: z.number().min(0).max(3).default(0).describe("Whole-chain retries on failure (0-3). A retry re-navigates to the starting URL and replays every action; each attempt is reported under attempts[]."),
+    }).optional().describe("Content extraction options. selectors results are returned as content.json.extracted, so include \"json\" in formats when passing selectors — without it the extraction is not part of the response. Append @attr to a selector to read an attribute instead of the text (\"a.next@href\"); @value on an input, textarea or select reads what it holds after the actions (typed or selected), and any other @attr reads the attribute as written in the page's HTML. :checked, [checked] and option:checked reflect the checkbox, radio and select state after the actions. A bare selector returns null, one value or an array by how many elements match; {selector, multiple: true} always returns an array ([] when nothing matches)."),
+    continueOnActionError: z.boolean().default(false).describe("Continue executing actions if one fails. A call that succeeds past failed actions names them in warnings (actionResults[i] and the action type). It also runs the actions when the initial load is a bot wall or an HTTP error page, where the chain otherwise stops before its first action."),
+    maxRetries: z.number().min(0).max(3).default(0).describe("Whole-chain retries on failure (0-3). A retry re-navigates to the starting URL and replays every action; each attempt is reported under attempts[], a failed one naming the action that stopped it in failedAction. A retry replays the same selectors, so it does not fix a selector that matches nothing."),
     screenshotOnError: z.boolean().default(true).describe("Capture screenshot when an error occurs"),
     respect_robots: COMPLIANCE_PARAMS.respect_robots,
     ...MAX_INLINE_CHARS_PARAM,
@@ -1133,7 +1138,9 @@ registerToolIfEnabled("browser_session", {
     format: z.enum(["png", "jpeg"]).default("png").describe("screenshot: image format"),
     quality: z.number().min(0).max(100).default(80).describe("screenshot: JPEG quality"),
     selector: z.string().optional().describe("screenshot: capture just this element (a ref like \"@e2\" works)"),
-    ...MAX_INLINE_CHARS_PARAM
+    ...MAX_INLINE_CHARS_PARAM,
+    // snapshot, act and read only: the operations that return page content.
+    ...REDACT_PII_PARAM
   }
 }, withAuth("browser_session", async (params) => {
   try {

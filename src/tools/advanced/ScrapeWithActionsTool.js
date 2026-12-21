@@ -5,16 +5,19 @@
 
 import { z } from 'zod';
 import { EventEmitter } from 'events';
-import ActionExecutor from '../../core/ActionExecutor.js';
+import ActionExecutor, { JS_DISABLED_MESSAGE } from '../../core/ActionExecutor.js';
+import { assertUrlAllowed } from '../../utils/ssrfGuard.js';
+import { browserPreflightCheck } from '../../utils/robotsGate.js';
 import { load } from 'cheerio';
-import { flattenText } from 'crawlforge-extractors';
+import { flattenText, absoluteUrls } from 'crawlforge-extractors';
 
 // Import existing tool for content extraction
 import ExtractContentTool from '../extract/extractContent.js';
 import { stealthDocumentVerdict } from '../../utils/stealthVerdict.js';
 import { elementText } from '../../utils/elementText.js';
-import { parseSelectorSpec } from '../basic/scrapeStructured.js';
+import { parseFieldSpec } from '../basic/scrapeStructured.js';
 import { pageTitle } from '../../utils/pageTitle.js';
+import { spliceFrames, framesHtml, framesText } from '../../core/browser/frames.js';
 import { htmlToMarkdown } from '../../utils/htmlToMarkdown.js';
 import { resolveStealthEngine, redactProxyEntry, assertProxyEngineAllowed } from '../../core/StealthBrowserManager.js';
 import { actionQueue as sharedActionQueue } from '../../core/browser/actionQueue.js';
@@ -231,7 +234,12 @@ const ScrapeWithActionsSchema = z.object({
 
   // Content extraction options
   extractionOptions: z.object({
-    selectors: z.record(z.string()).optional(),
+    // A field is "css", "css@attr" or {selector, multiple: true} (always an
+    // array), as in scrape_structured (fix plan 5.4).
+    selectors: z.record(z.union([
+      z.string(),
+      z.object({ selector: z.string(), multiple: z.boolean().optional() })
+    ])).optional(),
     includeMetadata: z.boolean().default(true),
     includeLinks: z.boolean().default(true),
     includeImages: z.boolean().default(true)
@@ -273,6 +281,40 @@ const ScrapeWithActionsSchema = z.object({
   },
   { message: 'recordingName is required when record is true' }
 );
+
+/**
+ * Write the live checkbox/radio `checked` and select `selected` state onto the
+ * serialized copy, matched by position and tag as `@value` is. When the
+ * control counts differ (a control added or removed between the two reads)
+ * the copy is left as it is: a shifted mapping would mark the wrong boxes.
+ */
+function syncFormState($, controls, formValues) {
+  if (!Array.isArray(formValues) || formValues.length !== controls.length) return;
+  if (!controls.every((el, i) => formValues[i]?.tag === el.name)) return;
+  controls.forEach((el, i) => {
+    const live = formValues[i];
+    if (typeof live.checked === 'boolean') {
+      if (live.checked) $(el).attr('checked', 'checked');
+      else $(el).removeAttr('checked');
+    } else if (Array.isArray(live.selected)) {
+      $(el).find('option').each((j, option) => {
+        if (live.selected.includes(j)) $(option).attr('selected', 'selected');
+        else $(option).removeAttr('selected');
+      });
+    }
+  });
+}
+
+/**
+ * A captured page's text from its HTML (`script`, `style` and the never
+ * rendered elements already removed), rooted at `<body>`, or at
+ * `<frameset>` on a frame page, which has no body.
+ * @param {import('cheerio').CheerioAPI} $
+ * @returns {string}
+ */
+function bodyFlatText($) {
+  return flattenText($, $('body, frameset').first());
+}
 
 export class ScrapeWithActionsTool extends EventEmitter {
   constructor(options = {}) {
@@ -342,6 +384,11 @@ export class ScrapeWithActionsTool extends EventEmitter {
       }
 
       const validated = ScrapeWithActionsSchema.parse(params);
+      // Whether the caller set the viewport, read before the schema filled in
+      // 1280x720: camoufox ignores it, and only a caller who asked is told
+      // (fix plan 5.9).
+      validated.callerSetViewport = ['viewportWidth', 'viewportHeight']
+        .some((key) => params.browserOptions?.[key] !== undefined);
 
       // ── Replay mode — load saved recording and substitute actions ─────────
       if (validated.replayRecording) {
@@ -352,6 +399,13 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
       this.stats.totalSessions++;
       const sessionId = this.generateSessionId();
+
+      // What would be refused inside the slot anyway is refused before taking
+      // one (fix plan 4.6): a GitHub search URL waited its turn in the queue
+      // and launched a browser only to be told robots.txt disallows it.
+      const refusal = await this.preflightRefusal(validated, sessionId);
+      if (refusal) return refusal;
+
       const enqueuedAt = Date.now();
 
       if (this.enableLogging) {
@@ -369,6 +423,47 @@ export class ScrapeWithActionsTool extends EventEmitter {
     } catch (error) {
       this.log('error', `Scrape with actions failed: ${error.message}`);
       throw new Error(`Scrape with actions failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * The refusals the chain would meet in its slot, asked before it takes one:
+   * the SSRF guard, the blocklist and robots.txt on the start URL, and an
+   * executeJavaScript action that would stop the chain on a server where it
+   * is turned off. Each comes back as the failure body the chain would have
+   * returned, with nothing run and `queued_ms: 0`; null when none applies.
+   * The in-slot checks still run (DNS rebinding, the page moving).
+   */
+  async preflightRefusal(validated, sessionId) {
+    try {
+      await assertUrlAllowed(validated.url, { resolveDns: true });
+      await browserPreflightCheck(validated.url, { respectRobots: validated.respect_robots });
+      if (process.env.ALLOW_JAVASCRIPT_EXECUTION !== 'true' && !validated.continueOnActionError &&
+          validated.actions.some((action) => action.type === 'executeJavaScript' && !action.continueOnError)) {
+        throw new Error(JS_DISABLED_MESSAGE);
+      }
+      return null;
+    } catch (error) {
+      this.stats.failedSessions++;
+      return {
+        success: false,
+        sessionId,
+        url: validated.url,
+        finalUrl: validated.url,
+        executionTime: 0,
+        error: error.message,
+        navigations: [],
+        actionResults: [],
+        attempt: 0,
+        attempts: [],
+        totalActions: validated.actions.length,
+        successfulActions: 0,
+        failedActions: 0,
+        actionsExecuted: 0,
+        content: {},
+        screenshots: [],
+        queued_ms: 0
+      };
     }
   }
 
@@ -452,6 +547,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
       assertProxyEngineAllowed(resolved.engine, browserOptions);
       browserOptions.stealthMode = { enabled: true, engine: resolved.engine };
       if (resolved.fallbackWarning) warnings.push(resolved.fallbackWarning);
+      if (resolved.engine === 'camoufox' && params.callerSetViewport) {
+        warnings.push(
+          'browserOptions.viewportWidth/viewportHeight were not applied: camoufox sizes its window from its own ' +
+          'fingerprint. Set browserOptions.engine:"chromium" for a fixed viewport.'
+        );
+      }
     } else if (browserOptions.engine === 'camoufox') {
       // camoufox is the stealth browser's Firefox engine; a non-stealth chain
       // runs on the shared Chromium pool, where there is nothing to switch.
@@ -499,6 +600,7 @@ export class ScrapeWithActionsTool extends EventEmitter {
         timeout: browserOptions.timeout || 30000,
         retryChain: params.maxRetries,
         screenshotOnError: params.screenshotOnError,
+        stopOnUnusableInitialLoad: true,
         metadata: {
           sessionId: sessionContext.id,
           originalActionCount: params.actions.length,
@@ -542,23 +644,35 @@ export class ScrapeWithActionsTool extends EventEmitter {
     // results, so the reported attempt's came back twice (R24 4.4).
     const attempts = (chainResult.attempts || [
       { attempt: 1, success: chainResult.success, error: chainResult.error, results: chainResult.results }
-    ]).map(({ results = [], ...a }) => ({
-      ...a,
-      actionsExecuted: results.length,
-      successfulActions: results.filter((r) => r.success).length,
-      failedActions: results.filter((r) => !r.success).length
-    }));
+    ]).map(({ results = [], ...a }) => {
+      // The action that stopped a failed attempt (fix plan 4.11), so a retry
+      // that failed the same way says so without its whole results array.
+      const failedIndex = a.success ? -1 : results.findLastIndex((r) => !r.success);
+      return {
+        ...a,
+        actionsExecuted: results.length,
+        successfulActions: results.filter((r) => r.success).length,
+        failedActions: results.filter((r) => !r.success).length,
+        ...(failedIndex >= 0 ? {
+          failedAction: { index: failedIndex, type: results[failedIndex].type, error: results[failedIndex].error }
+        } : {})
+      };
+    });
     const intermediateStates = params.captureIntermediateStates ?
       await this.extractIntermediateStates(chainResult.capturedStates || [], params) : [];
 
-    // Get final page content after all actions (reads the post-action live page
-    // captured by ActionExecutor, falling back to a fresh fetch only if missing).
+    // The live page captured by ActionExecutor: after the last action, or
+    // where the chain failed. Never a fresh fetch.
     const finalContent = await this.extractFinalContent(params, chainResult);
 
     // Generate different formats
     const content = this.generateFormats(finalContent, params.formats, {
       actionResults,
-      intermediateStates
+      intermediateStates,
+      extractionOptions: params.extractionOptions,
+      // Which page the content is: "final" after every action, "failure"
+      // where the chain stopped, "none" when no page could be read.
+      contentCapturedAt: !chainResult.finalHtml ? 'none' : chainResult.success ? 'final' : 'failure'
     });
 
     const executionTime = Date.now() - sessionContext.startTime;
@@ -575,8 +689,56 @@ export class ScrapeWithActionsTool extends EventEmitter {
       status: chainResult?.navigationStatus ?? null
     }, { allowEmpty: true, fetcher: browserOptions.stealthMode?.enabled ? 'the stealth browser' : 'the browser' });
 
+    // The initial load is not bounded by browserOptions.timeout: stealth
+    // challenge handling runs after the navigation (fix plan 4.8).
+    const initialMs = chainResult.navigations?.[0]?.ms;
+    const navigationTimeout = browserOptions.timeout || 30000;
+    if (initialMs > navigationTimeout) {
+      warnings.push(
+        `The initial load took ${initialMs} ms, over browserOptions.timeout (${navigationTimeout} ms): ` +
+        'stealth challenge handling runs after the navigation and is not bounded by that timeout.'
+      );
+    }
+
+    // The robots gate's own notices (a respect_robots override, a long
+    // Crawl-delay), which this tool used to drop (fix plan 4.7).
+    for (const warning of chainResult.gateWarnings || []) {
+      if (!warnings.includes(warning)) warnings.push(warning);
+    }
+
+    // Same-origin frames whose documents are not in the content (fix plan
+    // 7.1); cross-origin frames are left out by design and not named.
+    const framesLeftOut = chainResult.finalFramesLeftOut || [];
+    if (framesLeftOut.length) {
+      const named = framesLeftOut.slice(0, 3).map(({ url, reason }) => `${url} (${reason})`);
+      warnings.push(
+        `${framesLeftOut.length} same-origin frame${framesLeftOut.length === 1 ? ' was' : 's were'} left out of ` +
+        'text, markdown and selectors: ' + named.join('; ') + (framesLeftOut.length > 3 ? '; ...' : '')
+      );
+    }
+
+    const success = chainResult.success && verdict.success;
+    // attempts[] agrees with the verdict (fix plan 4.10): a chain that ran
+    // every action and ended on a wall did not succeed on that attempt either.
+    const lastAttempt = attempts.at(-1);
+    if (!success && lastAttempt) {
+      lastAttempt.success = false;
+      lastAttempt.error = lastAttempt.error || chainResult.error || verdict.error;
+      if (verdict.blocked) lastAttempt.blocked = verdict.blocked;
+    }
+    // continueOnError lets a chain succeed past failed actions; say so where
+    // the caller looks first, not only in actionResults (fix plan 1.8).
+    const failedIndexes = actionResults.flatMap((r, i) => (r.success ? [] : [i]));
+    if (success && failedIndexes.length > 0) {
+      const named = failedIndexes.slice(0, 5).map((i) => `actionResults[${i}] ${actionResults[i].type}`);
+      warnings.push(
+        `${failedIndexes.length} of ${actionResults.length} actions failed and the chain went on: ` +
+        named.join(', ') + (failedIndexes.length > 5 ? ', ...' : '')
+      );
+    }
+
     return {
-      success: chainResult.success && verdict.success,
+      success,
       sessionId: sessionContext.id,
       url: params.url,
       // Where the chain ended: a click, a form submit or a redirect moves the
@@ -704,7 +866,10 @@ export class ScrapeWithActionsTool extends EventEmitter {
       });
     }
 
-    let insertIndex = 0;
+    // After the leading waits and before the first other action. Starting at
+    // 0 put the fill first in a chain of waits only, so it ran before the
+    // wait for the form it fills (fix plan 5.8).
+    let insertIndex = actions.length;
     for (let i = 0; i < actions.length; i++) {
       if (actions[i].type !== 'wait') {
         insertIndex = i;
@@ -742,6 +907,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
       result: result.result,
       recovered: result.recovered,
       recoveryStrategy: result.recoveryStrategy,
+      // click/press/select/check/type: whether the action loaded a document.
+      navigated: result.navigated,
+      // click/press/select/check: ms waited for the host's Crawl-delay first.
+      pacedMs: result.pacedMs,
+      // JavaScript dialogs the action raised, and how each was answered.
+      dialogs: result.dialogs,
       jsResult: result.type === 'executeJavaScript' && result.result ? result.result.result : undefined
     }));
   }
@@ -751,9 +922,11 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
     for (const stateData of capturedStates) {
       try {
-        const $ = load(stateData.html);
+        // Same-origin frames placed in the page (fix plan 7.1).
+        const frames = stateData.frames || [];
+        const $ = spliceFrames(stateData.html, frames, { tagControls: true });
         // Never rendered as text — the same strip the batch worker does (R15).
-        $('script, style, noscript, template').remove();
+        $('script, style, noscript, template, noframes').remove();
 
         const state = {
           capturePoint: stateData.afterActionIndex + 1,
@@ -764,7 +937,8 @@ export class ScrapeWithActionsTool extends EventEmitter {
         };
 
         if (params.formats.includes('text')) {
-          state.content.text = flattenText($);
+          // The rendered text (hidden nodes left out), else the HTML flattened.
+          state.content.text = framesText(stateData.text, frames) ?? bodyFlatText($);
         }
 
         if (params.formats.includes('html')) {
@@ -775,12 +949,12 @@ export class ScrapeWithActionsTool extends EventEmitter {
           state.content.json = {
             title: state.title,
             headings: this.extractHeadings($),
-            links: this.extractLinks($)
+            ...(params.extractionOptions?.includeLinks !== false ? { links: this.extractLinks($) } : {})
           };
         }
 
         if (params.extractionOptions?.selectors) {
-          state.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, stateData.formValues);
+          state.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, stateData.formValues, frames);
         }
 
         states.push(state);
@@ -794,41 +968,47 @@ export class ScrapeWithActionsTool extends EventEmitter {
 
   async extractFinalContent(params, chainResult = null) {
     try {
+      // extractContent's own option names (fix plan 5.2): includeLinks,
+      // includeImages and customSelectors were passed here and dropped by its
+      // schema. Markdown is built below from Readability's article HTML, so
+      // links can be made absolute and images and links left out on request.
+      const wantMarkdown = params.formats?.includes('markdown');
       const options = {
-        includeMetadata: params.extractionOptions?.includeMetadata !== false,
-        includeLinks: params.extractionOptions?.includeLinks !== false,
-        includeImages: params.extractionOptions?.includeImages !== false,
-        customSelectors: params.extractionOptions?.selectors
+        extractMetadata: params.extractionOptions?.includeMetadata !== false,
+        ...(wantMarkdown ? { includeCleanedHTML: true } : {})
       };
 
-      // extractContent only emits content.markdown when explicitly asked; honor
-      // a requested "markdown" format so generateFormats doesn't fall back to a
-      // "Content not available in markdown format" placeholder.
-      if (params.formats?.includes('markdown')) {
-        options.outputFormat = 'markdown';
+      // The live page the chain ended on: after its last action, or where it
+      // failed (fix plan 4.1). With no page captured there is nothing to
+      // report, and re-fetching the start URL over plain HTTP would pass off
+      // the pre-action page as the result, so no network call is made.
+      if (!chainResult?.finalHtml) {
+        return { success: false, content: {}, metadata: {} };
       }
-
-      // Prefer the post-action live page HTML captured during action execution.
-      // This ensures the final content reflects clicks/typing/navigation rather
-      // than re-fetching the original (pre-action) URL.
-      const extractResult = chainResult?.finalHtml
-        ? await this.extractContentTool.execute({
-          url: chainResult.finalUrl || params.url,
-          html: chainResult.finalHtml,
-          options
-        })
-        : await this.extractContentTool.execute({ url: params.url, options });
+      // Same-origin and about:blank frame documents, placed in a reading copy
+      // of the page for Readability, markdown and selectors (fix plan 7.1);
+      // the html format stays the main document.
+      const frames = chainResult.finalFrames || [];
+      const readingHtml = framesHtml(chainResult.finalHtml, frames);
+      const extractResult = await this.extractContentTool.execute({
+        url: chainResult.finalUrl || params.url,
+        html: readingHtml,
+        options
+      });
 
       // extractContent never honoured customSelectors, so extractionOptions.
       // selectors only ever surfaced inside captureIntermediateStates. Run them
-      // over the post-action DOM here, the one place every caller reads.
-      if (chainResult?.finalHtml && (params.extractionOptions?.selectors || params.formats?.includes('text'))) {
-        const $ = load(chainResult.finalHtml);
+      // over the post-action DOM here, the one place every caller reads. The
+      // readable-vs-body text choice below runs for every format: json alone
+      // carries the text too, and on a list page it returned one Readability
+      // card out of twenty (live test 2026-12-21).
+      if (chainResult?.finalHtml) {
+        const $ = spliceFrames(chainResult.finalHtml, frames, { tagControls: true });
         // Never rendered as text — the same strip the batch worker does (R15).
-        $('script, style, noscript, template').remove();
+        $('script, style, noscript, template, noframes').remove();
         extractResult.content = extractResult.content || {};
         if (params.extractionOptions?.selectors) {
-          extractResult.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, chainResult.finalFormValues);
+          extractResult.content.extracted = this.extractWithSelectors($, params.extractionOptions.selectors, chainResult.finalFormValues, frames);
         }
         // Readability picks a "main" block and drops form controls; on a small
         // post-action page (a demo form, a results panel) that leaves the
@@ -840,7 +1020,10 @@ export class ScrapeWithActionsTool extends EventEmitter {
         // rather than the boilerplate-removal guess — that read kept all 10
         // of quotes.toscrape.com's quotes where this text lost 3 (2026-10-20).
         const readable = extractResult.content.text || '';
-        const bodyText = flattenText($);
+        // The rendered text, as the page showed it: a hidden "Loading..." is
+        // not in it (fix plan 5.1). The flattened HTML when it could not be read.
+        // Each frame's text follows under a [frame: url] line.
+        const bodyText = framesText(chainResult.finalText, frames) ?? bodyFlatText($);
         const notMainContent = extractResult.extractionMethod && extractResult.extractionMethod !== 'readability';
         if ((readable.length < 300 || notMainContent) && bodyText.length > readable.length) {
           extractResult.content.text = bodyText;
@@ -848,19 +1031,24 @@ export class ScrapeWithActionsTool extends EventEmitter {
         }
       }
 
+      // Markdown from the same source as the text: Readability's article
+      // when it was the main content, otherwise the whole post-action page.
       // extractContent hands back text alone when Readability finds no
-      // article. support.southwest.com's help centre is a JS shell: after an
-      // 8 s wait the body text was there, `html` came back empty and
-      // `markdown` was the "Content not available" placeholder, reported as
-      // success (R20, 2026-09-07). The post-action DOM is in hand, so serve
-      // the requested formats from it instead of a placeholder.
+      // article, and support.southwest.com's JS-shell help centre came back
+      // as the "Content not available" placeholder, reported as success (R20,
+      // 2026-09-07).
       if (chainResult?.finalHtml) {
         extractResult.content = extractResult.content || {};
-        if (params.formats?.includes('markdown') && !extractResult.content.markdown) {
-          const bodyMarkdown = htmlToMarkdown(chainResult.finalHtml);
-          if (bodyMarkdown) {
-            extractResult.content.markdown = bodyMarkdown;
-            extractResult.content.markdownSource = 'body';
+        const { cleanedHTML } = extractResult.content;
+        delete extractResult.content.cleanedHTML;
+        if (wantMarkdown) {
+          const fromArticle = cleanedHTML && extractResult.extractionMethod === 'readability' &&
+            extractResult.content.textSource !== 'body';
+          const markdown = this.pageMarkdown(fromArticle ? cleanedHTML : readingHtml,
+            chainResult.finalUrl || params.url, params.extractionOptions);
+          if (markdown) {
+            extractResult.content.markdown = markdown;
+            if (!fromArticle) extractResult.content.markdownSource = 'body';
           }
         }
         if (params.formats?.includes('html') && !extractResult.content.html) {
@@ -880,14 +1068,40 @@ export class ScrapeWithActionsTool extends EventEmitter {
     }
   }
 
+  /**
+   * Markdown of a captured page or article: links and image sources made
+   * absolute against the page URL, images dropped when `includeImages` is
+   * false and links unwrapped to their text when `includeLinks` is false.
+   * @param {string} html
+   * @param {string} pageUrl
+   * @param {{ includeImages?: boolean, includeLinks?: boolean }} [extractionOptions]
+   * @returns {string}
+   */
+  pageMarkdown(html, pageUrl, extractionOptions = {}) {
+    const $ = load(html);
+    absoluteUrls($, pageUrl);
+    if (extractionOptions.includeImages === false) $('img, picture').remove();
+    if (extractionOptions.includeLinks === false) {
+      $('a').each((_, el) => { $(el).replaceWith($(el).contents()); });
+    }
+    return htmlToMarkdown($.html());
+  }
+
   generateFormats(finalContent, formats, additionalData) {
     const content = {};
 
     if (formats.includes('json')) {
+      // One shape (fix plan 5.5, OD3): each value once. `extracted` lives here
+      // only (it was also inside finalContent), and finalContent carries the
+      // text alone, never the markdown or html the other formats return; with
+      // selectors the extraction is the answer, and the text is left out.
+      const page = finalContent.content || {};
+      const options = additionalData.extractionOptions || {};
       content.json = {
-        finalContent: finalContent.content || {},
-        ...(finalContent.content?.extracted ? { extracted: finalContent.content.extracted } : {}),
-        metadata: finalContent.metadata || {},
+        title: finalContent.title ?? null,
+        ...(options.selectors && page.extracted ? { extracted: page.extracted } : {}),
+        ...(options.includeMetadata !== false ? { metadata: finalContent.metadata || {} } : {}),
+        contentCapturedAt: additionalData.contentCapturedAt,
         actionSummary: {
           totalActions: additionalData.actionResults.length,
           successfulActions: additionalData.actionResults.filter(r => r.success).length,
@@ -898,7 +1112,10 @@ export class ScrapeWithActionsTool extends EventEmitter {
             description: r.description,
             executionTime: r.executionTime
           }))
-        }
+        },
+        ...(options.selectors ? {} : {
+          finalContent: { text: page.text || '', textSource: page.textSource || 'main' }
+        })
       };
     }
 
@@ -949,33 +1166,53 @@ export class ScrapeWithActionsTool extends EventEmitter {
   /**
    * Run `extractionOptions.selectors` over a captured page. A selector may end
    * in `@attr` to read that attribute instead of the text, as in
-   * scrape_structured. `@value` on an input, textarea or select reads what the
+   * scrape_structured; `{selector, multiple: true}` always gives an array
+   * (`[]` for no match), where a bare selector gives null, one value or an
+   * array by how many elements matched. `@value` on an input, textarea or select reads what the
    * control holds now — typed or selected — from `formValues` (captured from
    * the live page, in document order); every other `@attr` reads the
-   * attribute as the page's HTML has it.
+   * attribute as the page's HTML has it. Checkbox, radio and option state
+   * from `formValues` is written onto this copy first, so `:checked`,
+   * `[checked]` and `option:checked` reflect what the actions did; the live
+   * page is never touched. A frame's controls (fix plan 7.1) carry
+   * `data-cf-v="k:i"` from spliceFrames and map to `frames[k - 1].formValues`
+   * by that position; the main document's controls carry none and map by
+   * position as before.
    */
-  extractWithSelectors($, selectors, formValues = []) {
+  extractWithSelectors($, selectors, formValues = [], frames = []) {
     const extracted = {};
-    const controls = $('input, textarea, select').toArray();
+    const controls = $('input, textarea, select').not('[data-cf-v]').toArray();
+    syncFormState($, controls, formValues);
+    frames.forEach((frame, k) => {
+      syncFormState($, $(`[data-cf-v^="${k + 1}:"]`).toArray(), frame.formValues);
+    });
 
+    const liveValue = (el) => {
+      const tag = $(el).attr('data-cf-v');
+      if (!tag) return formValues[controls.indexOf(el)];
+      const [k, i] = tag.split(':').map(Number);
+      return frames[k - 1]?.formValues?.[i];
+    };
     const read = (el, attribute) => {
       if (!attribute) return elementText($, el);
       if (attribute === 'value') {
-        const live = formValues[controls.indexOf(el)];
+        const live = liveValue(el);
         if (live?.tag === el.name) return live.value;
       }
       return $(el).attr(attribute) ?? null;
     };
 
-    for (const [key, raw] of Object.entries(selectors)) {
-      const { selector, attribute } = parseSelectorSpec(raw);
+    for (const [key, field] of Object.entries(selectors)) {
+      const { raw, selector, attribute, multiple } = parseFieldSpec(field);
       try {
         const elements = $(selector);
         
         // elementText keeps table structure (one line per row, cells joined
         // by " | "); cheerio's .text() ran CoinMarketCap's history table into
         // "DateOpen*HighLowClose**…" (2026-09-04).
-        if (elements.length === 0) {
+        if (multiple) {
+          extracted[key] = elements.toArray().map((el) => read(el, attribute));
+        } else if (elements.length === 0) {
           extracted[key] = null;
         } else if (elements.length === 1) {
           extracted[key] = read(elements.get(0), attribute);

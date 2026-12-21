@@ -42,7 +42,7 @@ const nextStepShape = z.string().optional().describe('Failed calls only: the too
 // A result over max_inline_chars comes back as a preview plus a handle for
 // read_result; these fields describe that shape wherever it can appear.
 const resultHandleShape = {
-  preview: z.string().optional().describe('The first max_inline_chars characters of the view named by view_path (or of the pretty-printed JSON)'),
+  preview: z.string().optional().describe('The start of the view named by view_path (or of the pretty-printed JSON), as much as fits with the rest of the response within max_inline_chars'),
   result_handle: z.string().optional().describe('Handle for read_result; the full result is kept 1 hour'),
   total_chars: z.number().optional().describe('Length of the full view in characters'),
   view: z.enum(['text', 'json']).optional().describe('Whether preview and read_result offsets index a text field or the pretty-printed JSON'),

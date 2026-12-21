@@ -332,7 +332,9 @@ export class ContentProcessor {
 
       // Standard meta tags
       if (nameLower === 'description') {
-        metadata.description = content;
+        // Collapsed like the title; a whitespace-only description is null
+        // (books.toscrape.com's category pages carry "\n    \n", fix plan 5.3).
+        metadata.description = content.replace(/\s+/g, ' ').trim() || null;
       } else if (nameLower === 'keywords') {
         metadata.keywords = content.split(',').map(k => k.trim());
       } else if (nameLower === 'author') {

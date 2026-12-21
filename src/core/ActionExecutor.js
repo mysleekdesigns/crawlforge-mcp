@@ -9,14 +9,19 @@ import { EventEmitter } from 'events';
 import { createHash } from 'node:crypto';
 import { assertUrlAllowed, assertNavigationAllowed } from '../utils/ssrfGuard.js';
 import { browserPreflight, redirectGate, pageMoveGate, gateRefusalCode, paceBrowserAction } from '../utils/robotsGate.js';
-import { isRef, resolveRef, reresolveRef, captureSnapshot } from './browser/snapshot.js';
+import { isRef, resolveRef, reresolveRef, replacedRefError, captureSnapshot, StaleRefError } from './browser/snapshot.js';
 import { settlePage } from './browser/settle.js';
 import { handleConsent } from './browser/consent.js';
 import { stealthDocumentVerdict } from '../utils/stealthVerdict.js';
+import { cleanErrorText } from '../server/errorText.js';
+import { FRAME_ELEMENTS } from './browser/frames.js';
 
 // Actions that can make the page send a request (follow a link, submit a form,
 // trigger a load): each waits out the page host's Crawl-delay first.
 const REQUESTING_ACTION_TYPES = new Set(['click', 'press', 'select', 'check']);
+// Actions whose result says whether they loaded a new document
+// (`actionResults[i].result.navigated`): the selector-timeout hint reads it.
+const NAVIGATED_REPORT_TYPES = new Set(['click', 'press', 'select', 'check', 'type']);
 
 // executeJavaScript hardening limits (only relevant when the deploy-time flag
 // ALLOW_JAVASCRIPT_EXECUTION=true is set; JS execution stays off by default).
@@ -29,12 +34,66 @@ const JS_EXECUTION_TIMEOUT_MS = parseInt(process.env.JS_EXECUTION_TIMEOUT_MS || 
 // for, the backstop can only say "timed out".
 const ACTION_TIMEOUT_GRACE_MS = 2000;
 
+// How long an action waits for the element that replaced its ref's (5.6).
+const REF_RERESOLVE_WAIT_MS = 2000;
+
 // Total error-recovery budget per action, shared by every strategy it tries
 // (their delay() pauses included). By the time recovery runs the action has
 // already spent its whole timeout failing, so recovery gets one bounded slice —
 // giving each strategy another full deadline made a chain that was never going
 // to work cost several times its stated timeout.
 const RECOVERY_TIMEOUT_MS = 3000;
+
+/** The executeJavaScript refusal; scrape_with_actions also gives it before the queue (fix plan 4.6). */
+export const JS_DISABLED_MESSAGE =
+  'JavaScript execution is disabled for security reasons. ' +
+  'Set ALLOW_JAVASCRIPT_EXECUTION=true environment variable to enable (NOT recommended in production). ' +
+  'This feature allows arbitrary code execution and should only be used in trusted environments.';
+
+// How long a failed chain waits to read the page it failed on (fix plan 4.1).
+const FAILURE_CAPTURE_TIMEOUT_MS = 3000;
+
+/**
+ * Throw INITIAL_NAVIGATION_FAILED when the initial load is a named wall or an
+ * HTTP error. The status is re-read from the page now, not taken from
+ * `initial.httpStatus`: that was read before checkNavigation's wall-grace
+ * window, and a challenge served as 403 that reloaded into the real page
+ * within it must not stop a chain that would succeed. Not a gate refusal
+ * code, so the error screenshot still runs; thrown before the retry loop, so
+ * the chain is never replayed.
+ */
+function assertInitialLoadUsable(page, initial) {
+  const status = page.__crawlforgeNavigation?.status ?? null;
+  if (!initial?.blocked && !(status >= 400)) return;
+  const what = initial?.blocked
+    ? `reached a ${initial.blocked.vendor} bot wall${status ? ` (HTTP ${status})` : ''}`
+    : `answered HTTP ${status}`;
+  throw Object.assign(
+    new Error(`The initial page load ${what}, so the chain was stopped before its first action. Set continueOnActionError:true to run the actions anyway.`),
+    { code: 'INITIAL_NAVIGATION_FAILED' }
+  );
+}
+
+/**
+ * The robots gate's warnings for a chain (a respect_robots override, a long
+ * Crawl-delay): the initial load's and the last navigate action's, once each.
+ */
+function chainGateWarnings(executionContext) {
+  return [...new Set([
+    ...(executionContext?.initialGateWarnings || []),
+    ...(executionContext?.page?.__crawlforgeGateWarnings || [])
+  ])];
+}
+
+/** `promise`, or a rejection after `ms`; the timer never holds the process open. */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 // How long a navigation whose document reads as a wall is watched for the wall
 // replacing itself before it is reported, re-read every NAVIGATION_WALL_POLL_MS.
@@ -52,35 +111,195 @@ const SELECTOR_WAIT_STATES = new Set(['attached', 'detached', 'visible', 'hidden
 const withoutHash = (url) => url.split('#')[0];
 
 /**
- * A failed action's message, naming its selector. Playwright names it only in
- * the "Call log:", which is stripped before the model reads the error (R25 3.2).
- */
-/**
- * The live `.value` of every input, textarea and select, in document order.
+ * The live `.value` of every input, textarea and select, in document order,
+ * plus `checked` for checkboxes and radios and the `selected` option indexes
+ * for selects.
  *
  * page.content() serializes attributes, and typing changes the property, not
  * the attribute: `input[type=number]@value` came back null after typing "42"
- * (live sweep 2026-10-20, 3.4). The serialized HTML's controls are matched to
- * these by position (ScrapeWithActionsTool.extractWithSelectors).
+ * (live sweep 2026-10-20, 3.4). A click on a radio sets `.checked` the same
+ * way, so `:checked` never matched (live test 2026-12-21). The serialized
+ * HTML's controls are matched to these by position
+ * (ScrapeWithActionsTool.extractWithSelectors).
  * @param {Page} page - Playwright page
- * @returns {Promise<Array<{tag: string, value: string}>>} [] when the page cannot answer
+ * @returns {Promise<Array<{tag: string, value: string, checked?: boolean, selected?: number[]}>>}
+ *   [] when the page cannot answer
  */
 async function readFormValues(page) {
   try {
     return await page.evaluate(() => Array.from(
       document.querySelectorAll('input, textarea, select'),
-      (el) => ({ tag: el.localName, value: el.value })
+      (el) => {
+        const entry = { tag: el.localName, value: el.value };
+        if (el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+          entry.checked = el.checked;
+        } else if (el.localName === 'select') {
+          entry.selected = Array.from(el.options).flatMap((option, i) => (option.selected ? [i] : []));
+        }
+        return entry;
+      }
     ));
   } catch (_) {
     return [];
   }
 }
 
+/**
+ * The page's rendered text: `document.body.innerText`, read by the server
+ * (not a caller script, so ALLOW_JAVASCRIPT_EXECUTION does not apply). Hidden
+ * nodes, `<template>`, `<noscript>` and `<noframes>` are left out, which the
+ * serialized HTML cannot tell apart: the-internet's dynamic_loading/2 text
+ * read "Loading..." after the content had loaded (live test 2026-12-21).
+ * One line per rendered line, spaces collapsed, blank lines dropped, as
+ * flattenText gives it.
+ * @param {Page} page - Playwright page
+ * @returns {Promise<string|null>} null when the page cannot answer
+ */
+async function readRenderedText(page) {
+  try {
+    const raw = await page.evaluate(() => (document.body ? document.body.innerText : ''));
+    if (typeof raw !== 'string') return null;
+    return raw.split('\n').map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+  } catch (_) {
+    return null;
+  }
+}
+
+// Which frame documents a capture reads (fix plan 7.1): nested at most this
+// deep, at most this many in all, each at most about this large, each read
+// given this long.
+const FRAME_MAX_DEPTH = 3;
+// How much of a JavaScript dialog's message is kept (fix plan 7.2).
+const DIALOG_MESSAGE_CHARS = 500;
+const FRAME_MAX_COUNT = 20;
+const FRAME_MAX_CHARS = 1_000_000;
+const FRAME_READ_MS = 5000;
+// What the whole frame walk may take: a frame that hangs must not cost the
+// capture its main document. Shorter at failure, where the capture is capped.
+const FRAME_WALK_MS = 8000;
+const FRAME_WALK_AT_FAILURE_MS = 1500;
+
+const originOf = (url) => {
+  try {
+    const { protocol, origin } = new URL(url);
+    return /^https?:$/.test(protocol) ? origin : null;
+  } catch (_) {
+    return null;
+  }
+};
+
+/**
+ * The page's same-origin and about:blank/srcdoc frame documents (OD7), read
+ * natively as the main document is, parents before their children and each
+ * level in document order. Cross-origin frames stay out and are not named; a
+ * same-origin frame the gate refuses, one nested too deep, one past the count
+ * or the size limit, or one that could not be read is left out and named in
+ * `leftOut` with the reason. An about:blank or srcdoc frame holds what its
+ * parent wrote, so only a frame with a URL of its own meets the gate.
+ * @param {Page} page - Playwright page
+ * @param {(url: string) => Promise<void>} gateFrame - throws to refuse a frame URL
+ * @param {number} walkMs - what the whole walk may take; frames not reached by then are left out
+ * @returns {Promise<{ frames: Array<Object>, leftOut: Array<{url: string, reason: string}> }>}
+ */
+async function readFrames(page, gateFrame, walkMs) {
+  const frames = [];
+  const leftOut = [];
+  const deadline = Date.now() + walkMs;
+  const budget = () => Math.min(FRAME_READ_MS, deadline - Date.now());
+  const topOrigin = originOf(page.url());
+  const walk = async (parent, parentPath, depth) => {
+    const children = [];
+    for (const child of parent.childFrames()) {
+      const url = child.url();
+      const inherits = /^about:(blank|srcdoc)$/i.test(url);
+      if (!inherits && (topOrigin === null || originOf(url) !== topOrigin)) continue;
+      children.push({ child, url, inherits });
+    }
+    if (!children.length) return;
+    // Where each sits in its parent, read once its parent is known to be read.
+    for (const entry of children) {
+      if (budget() <= 0) continue;
+      try {
+        const element = await withTimeout(entry.child.frameElement(), budget());
+        Object.assign(entry, await withTimeout(element.evaluate((el, query) => {
+          const all = Array.from(el.ownerDocument.querySelectorAll(query));
+          return { slot: all.indexOf(el), slots: all.length };
+        }, FRAME_ELEMENTS), budget()));
+        await element.dispose().catch(() => {});
+      } catch (error) {
+        entry.error = error;
+      }
+    }
+    children.sort((a, b) => (a.slot ?? Infinity) - (b.slot ?? Infinity));
+    for (const { child, url, inherits, slot, slots, error } of children) {
+      const leave = (reason) => leftOut.push({ url, reason });
+      if (budget() <= 0 || (slot === undefined && !error)) { leave('the capture ran out of time to read it'); continue; }
+      if (error) { leave(`it could not be read (${cleanErrorText(error.message).split('\n')[0]})`); continue; }
+      if (depth > FRAME_MAX_DEPTH) { leave(`it is nested more than ${FRAME_MAX_DEPTH} frames deep`); continue; }
+      if (frames.length >= FRAME_MAX_COUNT) { leave(`the page has more than ${FRAME_MAX_COUNT} frames`); continue; }
+      try {
+        if (!inherits) await gateFrame(url);
+      } catch (refusal) {
+        leave(cleanErrorText(refusal.message).split('\n')[0]);
+        continue;
+      }
+      let read;
+      try {
+        read = await withTimeout((async () => ({
+          html: await child.content(),
+          text: await readRenderedText(child),
+          formValues: await readFormValues(child)
+        }))(), budget());
+      } catch (readError) {
+        leave(`it could not be read (${cleanErrorText(readError.message).split('\n')[0]})`);
+        continue;
+      }
+      if (read.html.length > FRAME_MAX_CHARS) { leave(`its document is over ${FRAME_MAX_CHARS} characters`); continue; }
+      const path = [...parentPath, slot];
+      frames.push({ path, slot, slots, url, ...read });
+      await walk(child, path, depth + 1);
+    }
+  };
+  await walk(page.mainFrame(), [], 1);
+  return { frames, leftOut };
+}
+
+/** `type` on an element that cannot take text (a heading, a link, a disabled or read-only field). */
+export class NotEditableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'NotEditableError';
+  }
+}
+
+const DETACHED_ERROR = /detached from the DOM|not attached to the DOM/i;
+// The selectors a snapshot ref resolves to: `aria-ref=f1e6` from the native
+// snapshot, `[data-cf-ref="e1"]` from the walk (quotes may come escaped).
+const INTERNAL_REF = /aria-ref=[a-z0-9]+|\[data-cf-ref=\\?"?e\d+\\?"?\]/gi;
+const DETACHED_MARKER = 'the element was detached from the DOM: the page re-rendered it';
+
+/**
+ * A failed action's message, naming its selector. Playwright names it only in
+ * the "Call log:", which is stripped before the model reads the error (R25 3.2).
+ *
+ * Cleaned here, not only by withAuth: with continueOnActionError the chain
+ * succeeds, and withAuth cleans failed results only, so per-action errors kept
+ * ANSI codes, the call log and internal `aria-ref=` locators. A detached
+ * element is often named only in the call log, so it is marked before the log
+ * goes, and the selector-timeout hint reads the marker.
+ */
 function actionErrorMessage(action, error) {
-  const firstLine = String(error.message).split('\n')[0];
+  const raw = String(error?.message ?? error);
+  let message = cleanErrorText(raw);
+  if (DETACHED_ERROR.test(raw) && !message.includes(DETACHED_MARKER)) {
+    message = `${message} (${DETACHED_MARKER})`;
+  }
+  const ref = [action.selector, action.toElement].find(isRef);
+  if (ref) message = message.replace(INTERNAL_REF, ref);
+  const firstLine = message.split('\n')[0];
   return action.selector && !firstLine.includes(action.selector)
-    ? `${action.type} on selector "${action.selector}": ${error.message}`
-    : error.message;
+    ? `${action.type} on selector "${action.selector}": ${message}`
+    : message;
 }
 
 // Action schemas
@@ -239,6 +458,10 @@ const ActionChainSchema = z.object({
   retryChain: z.number().min(0).max(3).default(0),
   // Per-chain override of the constructor's enableScreenshotOnError.
   screenshotOnError: z.boolean().optional(),
+  // Stop before the first action when the initial load is a wall or an HTTP
+  // error (fix plan 4.5). scrape_with_actions sets it; scrape's screenshot
+  // and branding renders read whatever page loaded, and leave it off.
+  stopOnUnusableInitialLoad: z.boolean().default(false),
   metadata: z.record(z.any()).prefault({})
 });
 
@@ -360,8 +583,12 @@ export class ActionExecutor extends EventEmitter {
       let chainResult;
       
       try {
+        const loadStartedAt = Date.now();
         page = await this.initializePage(url, browserOptions);
         executionContext.page = page;
+        // A navigate action replaces the page's gate warnings with its own;
+        // the initial load's are kept here (fix plan 4.7).
+        executionContext.initialGateWarnings = page.__crawlforgeGateWarnings || [];
 
         // Cookie/consent wall on the landing page (browserOptions.consent,
         // off unless asked for). A `navigate` action does the same for its
@@ -372,7 +599,22 @@ export class ActionExecutor extends EventEmitter {
 
         // navigations[0] is the initial load; each `navigate` action appends
         // its own (executeNavigateAction).
-        executionContext.navigations = [await this.checkNavigation(page, url, browserOptions)];
+        // `ms`: page creation through goto, challenge handling, consent and
+        // the wall check (fix plan 4.8). Stealth challenge handling runs after
+        // the navigation, outside browserOptions.timeout.
+        executionContext.navigations = [{
+          ...await this.checkNavigation(page, url, browserOptions),
+          ms: Date.now() - loadStartedAt,
+          // Dialogs the page raised while it loaded (fix plan 7.2).
+          ...(page.__crawlforgeDialogs?.length ? { dialogs: [...page.__crawlforgeDialogs] } : {})
+        }];
+
+        // A wall or an HTTP error on the initial load: the actions were written
+        // for the page, and running them on the wall only times them out one
+        // by one (fix plan 4.5). Unless continueOnError asks for them anyway.
+        if (validatedChain.stopOnUnusableInitialLoad && !validatedChain.continueOnError) {
+          assertInitialLoadUsable(page, executionContext.navigations[0]);
+        }
 
         // Execute chain with potential retries
         chainResult = await this.executeChainWithRetries(executionContext);
@@ -385,6 +627,9 @@ export class ActionExecutor extends EventEmitter {
           executionContext.finalHtml = finalState.html;
           executionContext.finalUrl = finalState.url;
           executionContext.finalFormValues = finalState.formValues;
+          executionContext.finalText = finalState.text;
+          executionContext.finalFrames = finalState.frames;
+          executionContext.finalFramesLeftOut = finalState.framesLeftOut;
         }
 
         // A read the server itself asks for (the branding format's computed
@@ -406,6 +651,30 @@ export class ActionExecutor extends EventEmitter {
         this.stats.failedChains++;
         executionContext.success = false;
         executionContext.error = error.message;
+
+        // The page the chain failed on, so the caller gets its text and the
+        // selectors run over it instead of a plain re-fetch of the start URL
+        // (fix plan 4.1). Read before the error screenshot so the two match;
+        // capped, because a page that hung the chain can hang content() too.
+        // Not when the gate refused: it has already emptied the page.
+        if (page && !gateRefusalCode(error)) {
+          try {
+            const failState = await withTimeout(
+              this.captureState(page, browserOptions, 'page content at failure', { frameWalkMs: FRAME_WALK_AT_FAILURE_MS }),
+              FAILURE_CAPTURE_TIMEOUT_MS
+            );
+            if (failState) {
+              executionContext.finalHtml = failState.html;
+              executionContext.finalUrl = failState.url;
+              executionContext.finalFormValues = failState.formValues;
+              executionContext.finalText = failState.text;
+              executionContext.finalFrames = failState.frames;
+              executionContext.finalFramesLeftOut = failState.framesLeftOut;
+            }
+          } catch (captureErr) {
+            this.log('warn', 'Failed to capture the page at failure: ' + captureErr.message);
+          }
+        }
 
         // Capture error screenshot if enabled
         if ((validatedChain.screenshotOnError ?? this.enableScreenshotOnError) && page) {
@@ -468,6 +737,8 @@ export class ActionExecutor extends EventEmitter {
           page: undefined, // Don't store page in history
           finalHtml: undefined,
           finalFormValues: undefined, // what was typed, passwords included
+          finalText: undefined,
+          finalFrames: undefined, // frame documents, typed values included
           screenshots: undefined,
           screenshotCount: executionContext.screenshots.length,
           capturedStates: undefined,
@@ -495,9 +766,13 @@ export class ActionExecutor extends EventEmitter {
         finalUrl: executionContext.finalUrl || url,
         finalHtml: executionContext.finalHtml,
         finalFormValues: executionContext.finalFormValues || [],
+        finalText: executionContext.finalText ?? null,
+        finalFrames: executionContext.finalFrames || [],
+        finalFramesLeftOut: executionContext.finalFramesLeftOut || [],
         navigationStatus: executionContext.page?.__crawlforgeNavigation?.status ?? null,
         navigations: executionContext.navigations || [],
         consent: executionContext.consent,
+        gateWarnings: chainGateWarnings(executionContext),
         executionTime: Date.now() - startTime,
         results: executionContext.results,
         attempt: executionContext.attempt,
@@ -522,6 +797,17 @@ export class ActionExecutor extends EventEmitter {
         url,
         executionTime: Date.now() - startTime,
         error: error.message,
+        // The page as it stood when the chain failed (4.1); absent when it
+        // could not be read or the gate refused it.
+        finalUrl: executionContext?.finalUrl,
+        finalHtml: executionContext?.finalHtml,
+        finalFormValues: executionContext?.finalFormValues || [],
+        finalText: executionContext?.finalText ?? null,
+        finalFrames: executionContext?.finalFrames || [],
+        finalFramesLeftOut: executionContext?.finalFramesLeftOut || [],
+        navigationStatus: executionContext?.page?.__crawlforgeNavigation?.status ?? null,
+        consent: executionContext?.consent,
+        gateWarnings: chainGateWarnings(executionContext),
         // Preserve whatever was captured before the failure (per-action
         // results, the error screenshot, and any intermediate-state
         // captures) instead of discarding them.
@@ -556,14 +842,16 @@ export class ActionExecutor extends EventEmitter {
           // (form half-filled, menu open, possibly a different URL) is not a
           // retry. Reload the starting URL so every attempt begins where the
           // first one did.
+          const reloadStartedAt = Date.now();
           await this.navigateToUrl(page, executionContext.url, {
             browserOptions: executionContext.browserOptions
           });
           // Only the last attempt's navigations are reported, so the reload
           // that starts this one is navigations[0].
-          executionContext.navigations = [
-            await this.checkNavigation(page, executionContext.url, executionContext.browserOptions)
-          ];
+          executionContext.navigations = [{
+            ...await this.checkNavigation(page, executionContext.url, executionContext.browserOptions),
+            ms: Date.now() - reloadStartedAt
+          }];
         }
 
         // Execute actions in sequence
@@ -599,7 +887,9 @@ export class ActionExecutor extends EventEmitter {
             this.stats.failedActions++;
             
             // Handle action failure
-            if (!action.continueOnError && !chain.continueOnError) {
+            // `halt`: the action moved the page somewhere the gate refused
+            // (refusedMove); the page is empty, so nothing after it can run.
+            if (actionResult.halt || (!action.continueOnError && !chain.continueOnError)) {
               throw Object.assign(new Error('Action failed: ' + actionResult.error), { code: actionResult.errorCode });
             }
           }
@@ -618,6 +908,8 @@ export class ActionExecutor extends EventEmitter {
                 url: captured.url,
                 html: captured.html,
                 formValues: captured.formValues,
+                text: captured.text,
+                frames: captured.frames,
                 timestamp: Date.now()
               });
             }
@@ -820,23 +1112,70 @@ export class ActionExecutor extends EventEmitter {
 
   /**
    * The page's URL and HTML, read natively (no caller-supplied JS, so it
-   * works regardless of ALLOW_JAVASCRIPT_EXECUTION), and the live value of
-   * each form control. A page that cannot be read yields null and a warning;
-   * a page the gate refuses throws.
+   * works regardless of ALLOW_JAVASCRIPT_EXECUTION), the live value of each
+   * form control and the rendered text (null when the page will not run the
+   * read; the caller then flattens the HTML). A page that cannot be read
+   * yields null and a warning; a page the gate refuses throws.
    * @param {Page} page - Playwright page
    * @param {Object} [browserOptions] - Browser options (`respectRobots` override)
    * @param {string} what - names the capture in the warning
-   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}> }|null>}
+   * @param {{ frameWalkMs?: number }} [options] - what reading the frame documents may take
+   * Same-origin and about:blank frame documents come beside it (fix plan
+   * 7.1), each URL held to the page-move gate as a request already made.
+   * @returns {Promise<{ url: string, html: string, formValues: Array<{tag: string, value: string}>, text: string|null, frames: Array<Object>, framesLeftOut: Array<{url: string, reason: string}> }|null>}
    */
-  async captureState(page, browserOptions, what) {
+  async captureState(page, browserOptions, what, { frameWalkMs = FRAME_WALK_MS } = {}) {
     return await this.readGated(page, browserOptions, async () => {
       try {
-        return { html: await page.content(), url: page.url(), formValues: await readFormValues(page) };
+        const html = await page.content();
+        const url = page.url();
+        const formValues = await readFormValues(page);
+        const text = await readRenderedText(page);
+        const gate = pageMoveGate(url, {
+          respectRobots: browserOptions?.respectRobots,
+          tool: browserOptions?.tool || 'scrape_with_actions'
+        });
+        // The frames never cost the capture its main document.
+        let framesRead = { frames: [], leftOut: [] };
+        try {
+          framesRead = await readFrames(page, async (frameUrl) => {
+            await assertUrlAllowed(frameUrl, { resolveDns: true });
+            await gate(frameUrl, { alreadyRequested: true });
+          }, frameWalkMs);
+        } catch (framesErr) {
+          this.log('warn', 'Failed to read the frames of ' + what + ': ' + framesErr.message);
+        }
+        return { html, url, formValues, text, frames: framesRead.frames, framesLeftOut: framesRead.leftOut };
       } catch (captureErr) {
         this.log('warn', 'Failed to capture ' + what + ': ' + captureErr.message);
         return null;
       }
     });
+  }
+
+  /**
+   * A chain action that moved the page somewhere the gate refused (fix plan
+   * 4.4): the move gets its `navigations` entry, with the status the site
+   * answered, and the action is reported failed with `halt` set, so the chain
+   * stops even under continueOnError and is not replayed (the error keeps the
+   * gate's code). Only for a chain, which reports navigations; a browser
+   * session still gets the refusal thrown.
+   */
+  refusedMove(action, actionResult, error, code, landedUrl, landedNavigation, executionContext) {
+    const httpStatus = landedNavigation?.url === landedUrl && Number.isInteger(landedNavigation.status)
+      ? landedNavigation.status
+      : null;
+    executionContext.navigations.push({ url: landedUrl, finalUrl: landedUrl, httpStatus, trigger: action.type });
+    const siteAnswer = httpStatus >= 400 ? ` The site answered HTTP ${httpStatus}: its own error or bot page.` : '';
+    return {
+      ...actionResult,
+      success: false,
+      result: undefined,
+      error: actionErrorMessage(action, error) + siteAnswer,
+      errorCode: code,
+      halt: true,
+      ...(NAVIGATED_REPORT_TYPES.has(action.type) ? { navigated: true } : {})
+    };
   }
 
   /**
@@ -850,26 +1189,57 @@ export class ActionExecutor extends EventEmitter {
    * @returns {Promise<Object>} Action result
    */
   async executeGatedAction(page, action, executionContext) {
+    const dialogsBefore = page.__crawlforgeDialogs?.length ?? 0;
+    const actionResult = await this.executeGatedActionInner(page, action, executionContext);
+    // The dialogs the action raised (fix plan 7.2).
+    const dialogs = page.__crawlforgeDialogs?.slice(dialogsBefore) ?? [];
+    if (dialogs.length && actionResult && typeof actionResult === 'object') actionResult.dialogs = dialogs;
+    return actionResult;
+  }
+
+  /** executeGatedAction without the dialog record. */
+  async executeGatedActionInner(page, action, executionContext) {
     const browserOptions = executionContext?.browserOptions;
     // A navigate leaves the page it is on and gates the URL it is sent to.
     if (action.type !== 'navigate') await this.assertPageAllowed(page, browserOptions);
     const urlBefore = page.url();
+    const loadsBefore = page.__crawlforgeDocLoads ?? 0;
     // A navigate waits its turn in its own pre-flight; these can send the page
     // somewhere too, and the request goes out before anything can ask.
-    if (REQUESTING_ACTION_TYPES.has(action.type)) await paceBrowserAction(urlBefore);
+    const pacedMs = REQUESTING_ACTION_TYPES.has(action.type) ? await paceBrowserAction(urlBefore) : undefined;
     const actionResult = await this.executeActionInternal(page, action, executionContext);
-    await this.assertPageAllowed(page, browserOptions);
+    // How long it waited for the host's Crawl-delay first (fix plan 4.7): a
+    // 30 s pause on news.ycombinator.com was otherwise unexplained.
+    if (pacedMs !== undefined && actionResult && typeof actionResult === 'object') actionResult.pacedMs = pacedMs;
+    // Where the action left the page, read before the gate empties a page it
+    // refuses: a type that drew a 418 bot page onto a disallowed path is a
+    // move the chain made, not a robots refusal of the page asked for.
+    const landedUrl = page.url();
+    const landedNavigation = page.__crawlforgeNavigation;
+    try {
+      await this.assertPageAllowed(page, browserOptions);
+    } catch (error) {
+      const refused = action.type !== 'navigate' && executionContext?.navigations && gateRefusalCode(error);
+      if (!refused) throw error;
+      return this.refusedMove(action, actionResult, error, refused, landedUrl, landedNavigation, executionContext);
+    }
     // A click that followed a link or a submit that posted a form is a
     // navigation nobody asked for by name. It has just passed the gate above;
     // it gets the same wall check and the same `navigations` entry a navigate
     // action's does, with `trigger` naming the action that caused it (R24: the
-    // chain reported only its start URL). A fragment change is the same document.
-    if (action.type !== 'navigate' && executionContext?.navigations &&
-        withoutHash(page.url()) !== withoutHash(urlBefore)) {
+    // chain reported only its start URL). A fragment change is the same
+    // document; a reload of the same URL (a form posted back to itself) is a
+    // new one, seen by the document-load counter.
+    const navigated = withoutHash(page.url()) !== withoutHash(urlBefore) ||
+      (page.__crawlforgeDocLoads ?? 0) !== loadsBefore;
+    if (action.type !== 'navigate' && executionContext?.navigations && navigated) {
       executionContext.navigations.push({
         ...await this.checkNavigation(page, page.url(), browserOptions),
         trigger: action.type
       });
+    }
+    if (NAVIGATED_REPORT_TYPES.has(action.type) && actionResult && typeof actionResult === 'object') {
+      actionResult.navigated = navigated;
     }
     return actionResult;
   }
@@ -919,7 +1289,7 @@ export class ActionExecutor extends EventEmitter {
       // "Action timeout".
       const backstopMs = timeout + ACTION_TIMEOUT_GRACE_MS;
       let backstopTimer;
-      const executionPromise = this.executeActionWithRefRetry(page, action, executionContext);
+      const executionPromise = this.executeActionWithRefRetry(page, action, executionContext, timeout);
       const timeoutPromise = new Promise((_, reject) => {
         backstopTimer = setTimeout(
           () => reject(new Error(
@@ -1100,37 +1470,42 @@ export class ActionExecutor extends EventEmitter {
 
   /**
    * Run the action; if its ref names an element the page has since replaced,
-   * re-find the element by the ref's role and name once and run it again.
+   * re-find the element by the ref's name and role first (fix plan 5.6).
    *
-   * Checked up front as well as on the error, because a detached ref does not
-   * always fail fast: Playwright reports "Element is not attached to the DOM"
-   * when the swap lands mid-action, but waits out the whole action timeout for
-   * a ref that was already detached when the action began.
+   * Only before acting: an action that has waited out its timeout is never
+   * run again, because the backstop (timeout + 2000 ms) would fire while the
+   * second run went on detached. The re-find waits at most 2 s, out of the
+   * action's own time. A ref whose element is gone, before or after the
+   * action, and that no single element replaced, fails with the stale-ref
+   * error rather than a selector timeout.
    * @param {Page} page - Playwright page
    * @param {Object} action - Action configuration
    * @param {Object} [executionContext] - Execution context
+   * @param {number} [timeout] - The action's deadline in ms
    * @returns {Promise<any>} Action result
    */
-  async executeActionWithRefRetry(page, action, executionContext) {
+  async executeActionWithRefRetry(page, action, executionContext, timeout = this.actionTimeout(action)) {
     const ref = [action.selector, action.toElement].find(isRef);
-    let reresolved = false;
-    if (ref) {
-      let matches = 1;
+    const gone = async () => {
       try {
-        matches = await this.elementLocator(page, ref).count();
+        return (await this.elementLocator(page, ref).count()) === 0;
       } catch (_) {
-        // A stale or unknown ref: the action itself reports it.
+        return false; // a stale or unknown ref: the action itself reports it
       }
-      if (matches === 0) reresolved = await reresolveRef(page, ref);
+    };
+    let toRun = action;
+    if (ref && await gone()) {
+      const startedAt = Date.now();
+      if (!(await reresolveRef(page, ref, { waitMs: Math.min(REF_RERESOLVE_WAIT_MS, Math.max(0, timeout - 1)) }))) {
+        throw replacedRefError(ref);
+      }
+      toRun = { ...action, timeout: Math.max(1, timeout - (Date.now() - startedAt)) };
     }
     try {
-      return await this.executeActionByType(page, action, executionContext);
+      return await this.executeActionByType(page, toRun, executionContext);
     } catch (error) {
-      if (!ref || reresolved || !/not attached to the DOM/i.test(error?.message) ||
-          !(await reresolveRef(page, ref))) {
-        throw error;
-      }
-      return await this.executeActionByType(page, action, executionContext);
+      if (ref && !(error instanceof StaleRefError) && await gone()) throw replacedRefError(ref);
+      throw error;
     }
   }
 
@@ -1222,9 +1597,11 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const locator = this.elementLocator(page, action.selector);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
-    
+    // Human-paced clicks only on a page opened in stealth. The simulator
+    // drops position and force, so a click that asks for either takes the
+    // locator path even there.
+    const humanBehaviorSimulator = (action.position || action.force) ? null : this.humanSimulatorFor(page);
+
     if (humanBehaviorSimulator) {
       // The simulator drives the mouse by selector, so the element still has to
       // be there before it starts (locator.click() would have waited for it).
@@ -1278,8 +1655,30 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const locator = this.elementLocator(page, action.selector);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
+    // Human-paced typing only on a page opened in stealth.
+    const humanBehaviorSimulator = this.humanSimulatorFor(page);
+
+    // Typing into a heading or a link "succeeded" and typed nothing (live
+    // test 2026-12-21). isEditable throws for an element that cannot take
+    // text and is false for a disabled or read-only field; a timeout is a
+    // missing element and keeps its own error.
+    let editable;
+    try {
+      editable = await locator.isEditable({ timeout });
+    } catch (error) {
+      if (/Timeout \d+ ?ms exceeded/i.test(error?.message)) throw error;
+      editable = false;
+    }
+    if (!editable) {
+      const kind = await locator
+        .evaluate((el) => (el.disabled ? 'a disabled ' : el.readOnly ? 'a read-only ' : 'a ') + `<${el.localName}>`,
+          undefined, { timeout: Math.min(timeout, 2000) })
+        .catch(() => 'an element');
+      throw new NotEditableError(
+        `type on "${action.selector}": the element is ${kind}, not a text field. ` +
+        'Take a snapshot and use a [textbox]/[searchbox] ref, or use click/select'
+      );
+    }
 
     if (action.clear) {
       await locator.selectText({ timeout });
@@ -1296,9 +1695,11 @@ export class ActionExecutor extends EventEmitter {
       await locator.pressSequentially(action.text, { delay: action.delay, timeout });
     }
     
+    // The count, never the text: a password typed here would otherwise come
+    // back in every result and sit in the result store for an hour.
     return {
       selector: action.selector,
-      text: action.text,
+      typedChars: action.text.length,
       cleared: action.clear
     };
   }
@@ -1342,9 +1743,9 @@ export class ActionExecutor extends EventEmitter {
   async executeScrollAction(page, action) {
     const timeout = this.actionTimeout(action);
 
-    // Check if stealth mode is enabled and use human behavior
-    const humanBehaviorSimulator = this.browserProcessor.stealthManager?.humanBehaviorSimulator;
-    
+    // Human-paced scrolling only on a page opened in stealth.
+    const humanBehaviorSimulator = this.humanSimulatorFor(page);
+
     if (action.toElement) {
       if (humanBehaviorSimulator) {
         // Use human-like scrolling to element
@@ -1426,8 +1827,19 @@ export class ActionExecutor extends EventEmitter {
     const timeout = this.actionTimeout(action);
     const values = action.values?.length ? action.values : [action.value];
 
-    const selected = await this.elementLocator(page, action.selector)
-      .selectOption(values, { timeout });
+    let locator = this.elementLocator(page, action.selector);
+    // A multi-select's options are reffed one by one, so a caller may name an
+    // option's ref; selectOption needs the <select> that holds it. Probed only
+    // for refs, which were already found up front, so a missing element does
+    // not wait twice.
+    if (isRef(action.selector)) {
+      const isOption = await locator
+        .evaluate((el) => el.localName === 'option', undefined, { timeout: Math.min(timeout, 2000) })
+        .catch(() => false);
+      if (isOption) locator = locator.locator('xpath=ancestor::select[1]');
+    }
+
+    const selected = await locator.selectOption(values, { timeout });
 
     // Faceted-search dropdowns commonly submit the form on change, so let any
     // navigation commit before the next action runs.
@@ -1549,7 +1961,10 @@ export class ActionExecutor extends EventEmitter {
     const navigation = await this.checkNavigation(page, action.url, executionContext?.browserOptions, {
       graceMs: Math.min(NAVIGATION_WALL_GRACE_MS, timeout - (Date.now() - startedAt))
     });
-    executionContext?.navigations?.push(navigation);
+    // `trigger: "navigate"` like every other entry an action adds (fix plan
+    // 4.9; index 0, the initial load, is the only one without), and `ms`, the
+    // navigation through its consent and wall checks (4.8).
+    executionContext?.navigations?.push({ ...navigation, trigger: 'navigate', ms: Date.now() - startedAt });
 
     return {
       url: action.url,
@@ -1587,12 +2002,14 @@ export class ActionExecutor extends EventEmitter {
     if (page.url() === previousUrl) {
       await page.waitForURL((url) => url.href !== previousUrl, { timeout: 2000 }).catch(() => {});
     }
+    // On a line of its own: appended to Playwright's message it joined the
+    // last indented "Call log:" line, and cleanErrorText drops the log.
     try {
       await this.navigateToUrl(page, previousUrl, { browserOptions });
-      error.message += ` The page was returned to ${previousUrl} by loading it again; ` +
+      error.message += `\nThe page was returned to ${previousUrl} by loading it again; ` +
         'state held only in the page (unsaved form input, script state) was lost.';
     } catch (_) {
-      error.message += ` The page could not be returned to ${previousUrl} and is now ${page.url()}.`;
+      error.message += `\nThe page could not be returned to ${previousUrl} and is now ${page.url()}.`;
     }
   }
 
@@ -1668,11 +2085,7 @@ export class ActionExecutor extends EventEmitter {
     const allowJsExecution = process.env.ALLOW_JAVASCRIPT_EXECUTION === 'true';
     
     if (!allowJsExecution) {
-      throw new Error(
-        'JavaScript execution is disabled for security reasons. ' +
-        'Set ALLOW_JAVASCRIPT_EXECUTION=true environment variable to enable (NOT recommended in production). ' +
-        'This feature allows arbitrary code execution and should only be used in trusted environments.'
-      );
+      throw new Error(JS_DISABLED_MESSAGE);
     }
     
     const script = typeof action.script === 'string' ? action.script : '';
@@ -1884,11 +2297,47 @@ export class ActionExecutor extends EventEmitter {
       }
     });
 
+    // Main-frame documents loaded so far. A login POST that 302s back to the
+    // same URL leaves page.url() unchanged, so the URL alone misses it;
+    // pushState and fragment changes fire no DOMContentLoaded, so they don't
+    // move this.
+    page.__crawlforgeDocLoads = 0;
+    page.on?.('domcontentloaded', () => {
+      page.__crawlforgeDocLoads++;
+    });
+
+    // JavaScript dialogs (fix plan 7.2), recorded for the action that raised
+    // them. With a listener Playwright no longer answers them itself, and an
+    // unanswered dialog hangs the page, so every one is answered: alert,
+    // confirm and prompt dismissed (what Playwright does with no listener),
+    // beforeunload accepted, because dismissing it cancels the navigation and
+    // a site's unsaved-changes guard would stop every click-away.
+    page.__crawlforgeDialogs = [];
+    page.on?.('dialog', async (dialog) => {
+      const type = dialog.type();
+      const accept = type === 'beforeunload';
+      page.__crawlforgeDialogs.push({
+        type,
+        message: String(dialog.message() ?? '').slice(0, DIALOG_MESSAGE_CHARS),
+        handled: accept ? 'accepted' : 'dismissed'
+      });
+      try {
+        await (accept ? dialog.accept() : dialog.dismiss());
+      } catch (_) {
+        // The page closed first or the dialog was already answered.
+      }
+    });
+
     try {
       // Apply CloudFlare and reCAPTCHA detection if stealth mode is enabled
       if (isStealth && this.browserProcessor.stealthManager) {
-        // Initialize human behavior simulator for the page
-        await this.browserProcessor.stealthManager.initializeHumanBehaviorSimulator();
+        // The simulator is stamped on this page, not read off the shared
+        // stealth manager: the manager keeps it until cleanup, and every
+        // later non-stealth chain, session or scrape on this executor would
+        // otherwise get simulated clicks and ~190 ms/char typing. A page
+        // stamp rather than browserOptions because browser_session act
+        // passes no stealth flag.
+        page.__crawlforgeHuman = await this.browserProcessor.stealthManager.initializeHumanBehaviorSimulator();
       }
 
       // Navigate to URL. The pre-flight above repeats inside navigateToUrl —
@@ -1926,15 +2375,25 @@ export class ActionExecutor extends EventEmitter {
   }
   
   /**
+   * The human-behaviour simulator for this page, or null. Set only by
+   * initializePage on a stealth page; plain pages always get standard
+   * Playwright input, whatever the shared stealth manager holds.
+   * @param {Page} page - Playwright page
+   * @returns {Object|null} HumanBehaviorSimulator or null
+   */
+  humanSimulatorFor(page) {
+    return page?.__crawlforgeHuman || null;
+  }
+
+  /**
    * Simulate initial human behavior when landing on a page
    * @param {Page} page - Playwright page
    * @returns {Promise<void>}
    */
   async simulateInitialPageInteraction(page) {
-    if (!this.browserProcessor.stealthManager?.humanBehaviorSimulator) return;
-    
-    const simulator = this.browserProcessor.stealthManager.humanBehaviorSimulator;
-    
+    const simulator = this.humanSimulatorFor(page);
+    if (!simulator) return;
+
     // Brief reading time for page load
     await simulator.simulateReadingTime(page);
     
@@ -1963,6 +2422,11 @@ export class ActionExecutor extends EventEmitter {
     // strategy here can find it again. Re-snapshotting is the caller's job:
     // fail the action now rather than spend the recovery budget on it.
     if (error?.name === 'StaleRefError') {
+      return { success: false };
+    }
+    // Likewise an element that cannot take text: the type strategy would
+    // type into the same heading again and report it recovered.
+    if (error?.name === 'NotEditableError') {
       return { success: false };
     }
 

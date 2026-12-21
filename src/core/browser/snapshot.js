@@ -56,7 +56,7 @@ const REF_PATTERN = /^@e[1-9]\d*$/;
 // Shared by both sources: the walk gets them as arguments, the translation of
 // the native snapshot reads them directly.
 const INTERACTIVE_ROLES = [
-  'button', 'link', 'checkbox', 'radio', 'textbox', 'combobox', 'menuitem',
+  'button', 'link', 'checkbox', 'radio', 'textbox', 'combobox', 'listbox', 'menuitem',
   'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'option', 'searchbox',
   'slider', 'spinbutton'
 ];
@@ -122,7 +122,11 @@ function snapshotScript({
     if (tag === 'input') return INPUT_ROLES[(el.getAttribute('type') || 'text').toLowerCase()] || tag;
     if (tag === 'a') return el.hasAttribute('href') ? 'link' : tag;
     if (tag === 'button' || tag === 'summary') return 'button';
-    if (tag === 'select') return 'combobox';
+    // A multi-select or a select drawn as a list (size > 1) is a listbox in
+    // ARIA, as the native snapshot reports it; a dropdown is a combobox.
+    if (tag === 'select') {
+      return el.multiple || Number(el.getAttribute('size')) > 1 ? 'listbox' : 'combobox';
+    }
     if (tag === 'textarea') return 'textbox';
     if (/^h[1-6]$/.test(tag)) return 'heading';
     return LANDMARK_TAGS[tag] || tag;
@@ -511,26 +515,57 @@ export function resolveRef(page, selector) {
   return state.refs.get(id).selector;
 }
 
+// A text field a page swaps out often comes back under another of these roles:
+// Wikipedia's [searchbox] "Search Wikipedia" is replaced by a typeahead
+// [combobox] of the same name (live test 2026-12-21).
+const TEXT_ENTRY_ROLES = ['textbox', 'searchbox', 'combobox'];
+const RERESOLVE_POLL_MS = 200;
+
+/**
+ * The error for a ref whose element the page replaced after the snapshot and
+ * no single element took its place.
+ * @param {string} ref - the ref as written (`@e4`)
+ * @returns {StaleRefError}
+ */
+export function replacedRefError(ref) {
+  return new StaleRefError(
+    `Element ref ${ref} named an element the page replaced after the snapshot; take a new snapshot, or use a CSS selector.`
+  );
+}
+
 /**
  * Point a ref whose element has left the document at the element that took
- * its place: the one element with the role and name the snapshot recorded.
+ * its place: the one element with the name the snapshot recorded and its role
+ * (a text field may come back as any text-entry role).
  *
  * A page can swap an element out without navigating — Wikipedia replaces its
  * search box after load — and the ref then names a detached node that no
- * action can reach (live sweep 2026-10-20, 3.2). This is not a guess: an
- * unnamed ref, or a role and name that match none or several elements, is left
- * as it was and the action fails as before.
+ * action can reach (live sweep 2026-10-20, 3.2). The replacement may not be
+ * there yet, so this looks every 200 ms for up to `waitMs`. It is not a guess:
+ * an unnamed ref, or a name that matches none or several elements when time
+ * runs out, is left as it was.
+ * @param {Page} page - Playwright page
+ * @param {string} selector - the ref (`@e1`)
+ * @param {{ waitMs?: number }} [options]
  * @returns {Promise<boolean>} true when the ref now names the replacement
  */
-export async function reresolveRef(page, selector) {
+export async function reresolveRef(page, selector, { waitMs = 0 } = {}) {
   const entry = isRef(selector) ? pageState.get(page)?.refs?.get(selector.slice(1)) : null;
   if (!entry?.role || !entry.name) return false;
+  const roles = TEXT_ENTRY_ROLES.includes(entry.role) ? TEXT_ENTRY_ROLES : [entry.role];
   // `s`: the name matches exactly and case-sensitively, not as a substring.
-  const candidate = `role=${entry.role}[name=${JSON.stringify(entry.name)}s]`;
-  const count = await page.locator(candidate).count().catch(() => 0);
-  if (count !== 1) return false;
-  entry.selector = candidate;
-  return true;
+  const candidates = roles.map((role) => `role=${role}[name=${JSON.stringify(entry.name)}s]`);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const counts = await Promise.all(candidates.map((c) => page.locator(c).count().catch(() => 0)));
+    if (counts.reduce((sum, n) => sum + n, 0) === 1) {
+      entry.selector = candidates[counts.indexOf(1)];
+      return true;
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(RERESOLVE_POLL_MS, left)));
+  }
 }
 
 /** Register the navigation listener that invalidates this page's refs. Idempotent. */

@@ -2,7 +2,7 @@
 name: crawlforge-web-scraping
 description: "Scrapes web pages and returns clean Markdown, HTML, plain text, links, or metadata using CrawlForge's scrape, fetch_url, extract_content, extract_text, extract_links, extract_metadata, map_site, and crawl_deep tools. Use when the user wants to scrape a URL, fetch a page, get the markdown or text of a website, extract links or metadata, read an article, map a site's URLs, generate a sitemap, or crawl a whole website or documentation site. Prefer the unified scrape tool to get multiple formats in one call; use map_site to discover URLs and crawl_deep to walk an entire site."
 metadata:
-  version: 6.25.1
+  version: 6.26.0
   source: crawlforge-mcp-server
 ---
 
@@ -213,8 +213,9 @@ prompt (elicitation). CLI: `crawlforge crawl https://docs.example.com --depth 3 
 `map_site` and `crawl_deep` accept `max_inline_chars` (default 40,000), as do
 `search_web`, `scrape_template`, `agent`, `generate_llms_txt` and the list
 operations of `track_changes`. A larger result comes back as its scalar
-fields plus `preview` (the first `max_inline_chars` characters of its text
-view), `result_handle`, `total_chars`, `truncated: true` and `expires_at`; the
+fields plus `preview` (the start of its text view, as much as fits with the
+rest of the response within `max_inline_chars`), `result_handle`,
+`total_chars`, `truncated: true` and `expires_at`; the
 full result stays 1 hour on the local machine, never uploaded. Read it with
 `read_result` instead of fetching again: `operation:"search"` with a `query`
 finds offsets, then `operation:"slice"` with `offset`/`length` reads around one;

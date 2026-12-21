@@ -335,8 +335,14 @@ export class HumanBehaviorSimulator {
     // 30 s default. It is not a mouse.click option, so it stays out of those.
     const { timeout, ...clickOptions } = options;
     const element = await page.waitForSelector(selector, { timeout });
+    // boundingBox() is relative to the viewport and page.mouse never scrolls,
+    // so an element below the fold was clicked at a point outside the window
+    // and the click landed nowhere (a "next page" link did not navigate).
+    if (element.scrollIntoViewIfNeeded) {
+      await element.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+    }
     const boundingBox = await element.boundingBox();
-    
+
     if (!boundingBox) {
       throw new Error('Element not visible for clicking');
     }
@@ -344,6 +350,16 @@ export class HumanBehaviorSimulator {
     // Calculate click position with slight randomness
     const clickX = boundingBox.x + boundingBox.width * (0.3 + Math.random() * 0.4);
     const clickY = boundingBox.y + boundingBox.height * (0.3 + Math.random() * 0.4);
+
+    // Still outside the window (a fixed-size viewport, a sticky overlay that
+    // keeps it from scrolling): a mouse click there would miss, so let
+    // Playwright click the element itself.
+    const viewport = page.viewportSize?.();
+    if (viewport && (clickX < 0 || clickY < 0 || clickX >= viewport.width || clickY >= viewport.height)) {
+      await element.click({ ...clickOptions, timeout });
+      this.stats.totalInteractions++;
+      return;
+    }
 
     // Get current mouse position (approximate)
     const currentX = boundingBox.x - 50 + Math.random() * 100;

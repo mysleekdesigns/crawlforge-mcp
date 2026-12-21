@@ -5,7 +5,30 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.26.0] - 2026-12-21
+
+Most of this release is the `scrape_with_actions` fix plan from the
+2026-12-21 live test (54 chains on real sites, 50 defects confirmed).
+
+### Added
+- **`reddit_search` thread mode takes `url` or `id`**: a reddit.com permalink
+  or redd.it link, or the post id (an alias of `link_id`), so a search
+  result's own fields read its thread. A url that names no post is refused.
+  Matches the REST route.
+
 ### Fixed
+- **A truncated result fits in `max_inline_chars`.** The preview took the whole
+  budget and the kept fields, the hint and `_cost` came on top, so a
+  `scrape_with_actions` chain at `max_inline_chars: 3000` came back as 4,131
+  characters. The response is now measured as it is sent (pretty JSON plus
+  room for `_cost`); when the kept fields do not fit, the largest kept
+  `content` field goes first, then the tool's `keep` fields from the end of its
+  list (`actionResults` loses each action's `result` before it goes), and the
+  last warning names each one with the `json_path` that reads it. The preview
+  gets what is left, stays a prefix of the stored view, and is empty, with the
+  hint saying so, when nothing is left (the hint, the handle and `_cost`
+  already fill `max_inline_chars: 1000`). Whether a result is shaped at all is
+  still decided by the size of its compact JSON.
 - **The server no longer creates `cache/`, `jobs/` and `webhooks/` in the
   folder it is started from.** The batch job store, the webhook queue, the
   disk cache, the sitemap cache and the metrics export defaulted to paths
@@ -15,6 +38,162 @@ All notable changes to CrawlForge MCP Server will be documented in this file.
   already did. `CACHE_DIR` still overrides the cache location, and the sitemap
   cache now follows `CACHE_DIR` and `CACHE_ENABLE_DISK` instead of always
   writing to `./cache/sitemaps`.
+- **`scrape_with_actions` and `browser_session` use plain input unless the
+  page was opened in stealth.** The stealth browser's human-behaviour
+  simulator, created by the first stealth chain or `stealth_mode` call, stayed
+  on the shared executor, so every later plain chain got simulated clicks (a
+  link below the fold was clicked outside the window and did not navigate) and
+  about 190 ms per typed character. The simulator is now tied to the stealth
+  page, it scrolls an element into view before clicking it, and a click with
+  `position` or `force` always takes the standard path.
+- **A form posted back to the same URL is a navigation.** A login that 302s
+  back to `/login` now gets its own `navigations` entry, and click, press,
+  select, check and type results carry `navigated`.
+- **`:checked`, `[checked]` and `option:checked` in `extractionOptions.selectors`
+  reflect the state after the actions**, not the page's HTML defaults.
+- **A `<select multiple>` gets a snapshot ref** (role `listbox`, both snapshot
+  sources), and a `select` action on one of its option refs acts on the select.
+- **`formats: ["json"]` alone gets the whole page text** when Readability kept
+  only one block of a list page.
+- **Per-action errors are cleaned** (no ANSI codes, Playwright call log or
+  internal `aria-ref=` locators; the caller's `@e` ref is named) when
+  `continueOnActionError` lets the chain succeed.
+- **The disabled `executeJavaScript` gets its own next step** (do not retry;
+  use `extractionOptions.selectors` or `extract_embedded_state`).
+- **A chain that succeeds past failed actions says so in `warnings`**, naming
+  up to five `actionResults` indexes.
+
+### Changed
+- **`scrape_with_actions` reads same-origin frames.** The text, markdown and
+  `extractionOptions.selectors` covered the main document only, so a TinyMCE
+  editor's typed text and a frameset page's whole text were missing. Frames
+  that are same-origin with the page, or about:blank and srcdoc frames, are now
+  read with it: each frame's text follows the page's under a `[frame: url]`
+  line, and for markdown and selectors its body is placed right after its
+  iframe or frame element (in a `div` that keeps the body's attributes, so
+  `#tinymce` matches). `@value`, `:checked` and `option:checked` read a frame's
+  own controls. Cross-origin frames stay out. Each frame URL is held to the
+  same SSRF, blocklist and robots.txt gate as a page move; a same-origin frame
+  it refuses, one nested more than 3 deep, one past the first 20 or one over
+  about 1 MB is left out and named in `warnings`. The `html` format is still
+  the main document.
+- **JavaScript dialogs are answered and reported.** An action that raises an
+  alert, confirm, prompt or beforeunload dialog carries `dialogs` in its
+  `actionResults` entry (`scrape_with_actions` and `browser_session` act), one
+  `{ type, message, handled }` each with `message` cut to 500 characters; a
+  dialog raised while the page loads is on `navigations[0].dialogs`. Alert,
+  confirm and prompt are still dismissed, as Playwright did on its own;
+  beforeunload is now accepted, so a page's leave-this-page guard no longer
+  cancels the navigation a click or a `navigate` action starts.
+- **A json-only `scrape_with_actions` result keeps `extracted` inline when it
+  is truncated.** `content.json.finalContent.text` is now its text view, so the
+  preview is page text, not the head of the JSON, and `content.json.extracted`
+  joins the fields kept inline (after `error` and `blocked`).
+- **`type` results report `typedChars` instead of the typed text**, in
+  `scrape_with_actions` and `browser_session`, so a password no longer comes
+  back in every result or sits in the result store.
+- **`type` fails on an element that cannot take text** (a heading, a link, a
+  disabled or read-only field) with an error naming the element, instead of
+  reporting success and typing nothing. No recovery retry is attempted, and the
+  next step points at a snapshot ref, never at `stealth_mode`.
+- **`redact_pii` covers the whole result on MCP**, as it already did over
+  REST: every string leaf is scanned (link texts, metadata, LLM-extracted
+  JSON, `content.json`, `actionResults`, `intermediateStates`), while URLs,
+  `finalUrl`, links, handles, base64 data and the server's own `_cost`/`cache`
+  blocks are left intact. The model pass (PERSON/LOCATION) still reads only
+  the main page text and says so in `warnings`.
+- **`browser_session` takes `redact_pii`** on `snapshot`, `act` and `read`.
+- **A failed `scrape_with_actions` chain returns the page it failed on**
+  (`finalUrl`, the page text, `extractionOptions.selectors` results), read
+  from the live page before the error screenshot, instead of a plain HTTP
+  re-fetch of the start URL that skipped the selectors. A page that cannot be
+  read gives empty content and no network call. `content.json.contentCapturedAt`
+  says `final`, `failure` or `none`. Over REST a chain that fails on a bot wall
+  is now a 502 `BLOCKED` naming the wall.
+- **Failure bodies are redacted and size-shaped.** `redact_pii` runs its regex
+  pass on a failed call too (never the model pass: a failure is free, and the
+  result says PERSON/LOCATION were not looked for), and `max_inline_chars`
+  applies to failures.
+- **The chain stops when the initial load is a bot wall or an HTTP error**,
+  before its first action, unless `continueOnActionError` is set; it is not
+  replayed by `maxRetries`. A challenge that replaces itself with the page
+  within the wall-grace window still runs.
+- **Refusals come before the browser queue.** An SSRF target, a blocklisted
+  host, a URL robots.txt disallows and an `executeJavaScript` chain on a server
+  with JavaScript off are refused with `queued_ms: 0`, without a page load or
+  an error screenshot.
+- **An action that moves the page onto a disallowed path is reported**: the
+  move gets its own `navigations` entry with the status the site answered, the
+  action is marked failed, and the chain stops. A move onto the site's own
+  error or bot page (an HTTP 4xx/5xx) gets a `next_step` saying it is a bot
+  block, not a robots rule, so `respect_robots: false` would not help.
+- **`next_step` names the wall or HTTP error a chain ended on**, with advice
+  that depends on the engine: stealth for a plain chain; for a stealth chain,
+  the other engine once, then your own proxy, never `stealth_mode`.
+- **Reporting:** a click, press, select or check that waited for the host's
+  Crawl-delay carries `pacedMs`; the robots gate's warnings (a
+  `respect_robots` override, a long Crawl-delay) reach `warnings`;
+  `navigations[0]` and `navigate` entries carry `ms`, and `navigate` entries
+  `trigger: "navigate"`; a slow stealth initial load past
+  `browserOptions.timeout` is warned about; `attempts[]` agrees with a failing
+  verdict (`blocked` on the last attempt); each failed attempt carries
+  `failedAction: {index, type, error}`.
+- **`scrape_with_actions` text is the rendered text** (`innerText` read from
+  the live page): a hidden spinner's "Loading..." is no longer in it. The
+  flattened HTML is the fallback when the page will not answer.
+  `extractionOptions.selectors` still read the whole DOM, hidden nodes
+  included, light DOM only.
+- **`extract_content` (and every tool that runs it: `scrape_with_actions`,
+  `browser_session` read, `deep_research` and others) leaves out `<template>`,
+  `<noscript>` and `<noframes>`** before main-content extraction and in the
+  fallback text, so a template's `<style>` no longer reads as
+  "p { color: white; ...". A frame page's text is read from its `<frameset>`.
+- **`scrape_with_actions` `extractionOptions.includeImages`, `includeLinks`
+  and `includeMetadata` take effect** (they were dropped before): images and
+  links are left out of the markdown, `content.json.metadata` and intermediate
+  states' `links` are omitted. Links and image sources in the markdown are now
+  absolute, and the markdown comes from the same source as the text (the
+  article, or the whole page when the text is the whole page).
+- **Page titles are normalised**: inner whitespace collapsed everywhere a
+  title is read (`pageTitle`, metadata, `extract_content`), and an empty title
+  is null; so is a whitespace-only meta description. `track_changes` baselines never compared titles, so none reports a
+  change from this.
+- **`extractionOptions.selectors` accepts `{selector, multiple: true}`**, as in
+  `scrape_structured`: always an array, `[]` when nothing matches.
+- **One `content.json` shape** in `scrape_with_actions`: `title` (the final
+  page's), `extracted` (with selectors, and only here: the copy inside
+  `finalContent` is gone), `metadata` (unless `includeMetadata: false`),
+  `contentCapturedAt`, `actionSummary`, and `finalContent: {text, textSource}`
+  (`textSource` is `main` or `body`). With selectors there is no
+  `finalContent`; ask for the `text` format for the page text. `finalContent`
+  no longer repeats the markdown, html or `markdownSource`.
+- **A snapshot ref whose element the page replaced is re-found** by its name
+  for up to 2 s before the action (a search box that comes back as a
+  combobox counts as the same field), and an action that timed out is never
+  run a second time. When no single element replaced it, the action fails with
+  "named an element the page replaced after the snapshot" and a `stale_ref`
+  next step, instead of a selector timeout.
+- **A selector failure's `next_step` reads the chain**: the element was
+  re-rendered mid-action, the click or press before it loaded no page
+  (`navigated: false`), or an action moved the page somewhere else. The
+  per-action `timeout` is documented as defaulting to (and capped by)
+  `browserOptions.timeout`.
+- **`formAutoFill` runs after the chain's leading waits** in a chain of waits
+  only too (it ran first, before the wait for its form).
+- **A viewport set on a camoufox chain is warned about**: camoufox sizes its
+  window from its fingerprint. The MCP schema no longer fills in 1280x720
+  before the tool can tell whether the caller set it.
+- **Amazon's 503 "Sorry! Something went wrong!" page is named as an amazon
+  block** (`blocked.vendor: "amazon"`, by its `ref=cs_503_` links on a short
+  page) instead of "Retry later; the server, not the page, failed".
+  crawlforge-extractors 1.18.4.
+- **A redirect onto another host whose robots.txt disallows the page is
+  `BLOCKED`**, not `ROBOTS_DISALLOWED`. federalregister.gov sends crawlers to
+  unblock.federalregister.gov, whose robots.txt disallows everything, and
+  `respect_robots: false`, the way through the old message named, would only
+  have fetched that wall page. The next step names `stealth_mode`. Same-host
+  redirects and page moves stay `ROBOTS_DISALLOWED`; no outcome or price
+  changes.
 
 ## [6.25.1] - 2026-11-12
 

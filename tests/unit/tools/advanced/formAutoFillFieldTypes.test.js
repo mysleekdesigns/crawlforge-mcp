@@ -100,8 +100,9 @@ describe('formAutoFill builds the action each field type needs', () => {
         { selector: '#e', value: '/etc/hosts', type: 'file', waitAfter: 0 }
       ]
     });
+    assert.deepEqual(chain[0], { type: 'wait', duration: 10 }, 'the leading wait runs first (fix plan 5.8)');
     assert.deepEqual(
-      chain.slice(0, 5).map(({ type, selector, text, value, fieldType }) => ({ type, selector, text, value, fieldType })),
+      chain.slice(1, 6).map(({ type, selector, text, value, fieldType }) => ({ type, selector, text, value, fieldType })),
       [
         { type: 'type', selector: '#a', text: 'x', value: undefined, fieldType: undefined },
         { type: 'select', selector: '#b', text: undefined, value: 'y', fieldType: undefined },
@@ -110,6 +111,15 @@ describe('formAutoFill builds the action each field type needs', () => {
         { type: 'check', selector: '#e', text: undefined, value: '/etc/hosts', fieldType: 'file' }
       ]
     );
+  });
+
+  test('the fill runs after the leading waits and before the first other action (fix plan 5.8)', () => {
+    const fill = { fields: [{ selector: '#u', value: 'x', type: 'text', waitAfter: 0 }] };
+    const order = (actions) => tool.insertFormAutoFillActions(actions, fill).map((a) => a.selector || a.type);
+    assert.deepEqual(order([{ type: 'wait', selector: '#u' }, { type: 'wait', duration: 10 }]), ['#u', 'wait', '#u'], 'a chain of waits only: the fill last');
+    assert.deepEqual(order([{ type: 'wait', selector: '#form' }, { type: 'click', selector: '#go' }, { type: 'wait', duration: 10 }]), ['#form', '#u', '#go', 'wait']);
+    assert.deepEqual(order([{ type: 'click', selector: '#go' }]), ['#u', '#go']);
+    assert.deepEqual(order([]), ['#u']);
   });
 });
 

@@ -173,7 +173,8 @@ describe('ActionExecutor checks every navigation', () => {
       url: `${baseUrl}/`,
       finalUrl: `${baseUrl}/`,
       httpStatus: 403,
-      blocked: result.navigations[0].blocked
+      blocked: result.navigations[0].blocked,
+      ms: result.navigations[0].ms // fix plan 4.8: the initial load's time
     });
     assert.equal(result.navigations[0].blocked.vendor, 'cloudflare');
     assert.equal(result.navigations[1].httpStatus, 202);
@@ -194,7 +195,7 @@ describe('ActionExecutor checks every navigation', () => {
     });
 
     assert.equal(result.success, true, result.error);
-    assert.deepEqual(result.navigations, [{ url: `${baseUrl}/`, finalUrl: `${baseUrl}/`, httpStatus: 202 }]);
+    assert.deepEqual(result.navigations, [{ url: `${baseUrl}/`, finalUrl: `${baseUrl}/`, httpStatus: 202, ms: result.navigations[0].ms }]);
   });
 
   test('a page that cannot be read is reported without a verdict, and without waiting', async () => {
@@ -206,7 +207,7 @@ describe('ActionExecutor checks every navigation', () => {
     });
 
     assert.equal(result.success, true, result.error);
-    assert.deepEqual(result.navigations, [{ url: `${baseUrl}/`, finalUrl: `${baseUrl}/`, httpStatus: 200 }]);
+    assert.deepEqual(result.navigations, [{ url: `${baseUrl}/`, finalUrl: `${baseUrl}/`, httpStatus: 200, ms: result.navigations[0].ms }]);
     assert.ok(Date.now() - started < 2000, 'no wall-clearing wait for an unreadable page');
   });
 });

@@ -85,6 +85,15 @@ const PAGES = {
 <button id="in-frame" onclick="log.textContent = 'frame clicked'">In frame</button><div id="log"></div>
 </body></html>`,
   '/editor': `<html><body contenteditable="true" aria-label="Rich Text Area"><p>Your content goes here.</p></body></html>`,
+  // Fix plan 1.4: a multi-select is a listbox and must get a ref.
+  '/multi': `<html><head><title>Multi</title></head><body style="margin:0">
+<label for="cars">Cars</label>
+<select id="cars" multiple><option value="volvo">Volvo</option><option value="saab">Saab</option><option value="audi">Audi</option></select>
+<select aria-label="One"><option>a</option></select>
+</body></html>`,
+  '/multiframe': `<html><head><title>Multi frame</title></head><body style="margin:0">
+<iframe src="/multi"></iframe>
+</body></html>`,
   '/widgets': `<html><head><title>Widgets</title></head><body style="margin:0">
 <div contenteditable="true" aria-label="Message"><p>Draft</p></div>
 <div onclick="log.textContent = 'card clicked'" style="cursor:pointer">Open card <span>details</span></div>
@@ -234,6 +243,39 @@ describe('captureSnapshot', { skip: !browser && 'Chromium not installed' }, () =
       await page.locator(resolveRef(page, '@e3')).fill('typed into the frame');
       assert.equal(await page.frameLocator('iframe >> nth=1').locator('body').textContent(), 'typed into the frame');
     }, { path: '/frame' });
+  });
+
+  test('a multi-select is a reffed listbox in both sources; a dropdown stays a combobox', async () => {
+    const expected = [
+      '[document] "Multi"',
+      '  @e1 [listbox] "Cars"',
+      '    @e2 [option] "Volvo"',
+      '    @e3 [option] "Saab"',
+      '    @e4 [option] "Audi"',
+      '  @e5 [combobox] "One"'
+    ];
+    await withPage(async (page) => {
+      const native = await captureSnapshot(page);
+      assert.equal(native.source, 'aria');
+      assert.deepEqual(native.tree.split('\n'), expected);
+
+      page.ariaSnapshot = async () => { throw new Error('ariaSnapshot unavailable'); };
+      const walk = await captureSnapshot(page);
+      assert.equal(walk.source, 'walk');
+      assert.deepEqual(walk.tree.split('\n'), expected);
+    }, { path: '/multi' });
+  });
+
+  test('a multi-select inside a same-origin iframe is reffed too', async () => {
+    await withPage(async (page) => {
+      await page.frameLocator('iframe').locator('#cars').waitFor();
+      const snapshot = await captureSnapshot(page);
+      assert.ok(snapshot.tree.split('\n').some((line) => /@e1 \[listbox\] "Cars"/.test(line)), snapshot.tree);
+      await page.locator(resolveRef(page, '@e1')).selectOption(['volvo', 'audi']);
+      const picked = await page.frameLocator('iframe').locator('#cars')
+        .evaluate((el) => Array.from(el.selectedOptions, (o) => o.value));
+      assert.deepEqual(picked, ['volvo', 'audi']);
+    }, { path: '/multiframe' });
   });
 
   test('an editing host and a pointer-cursor <div> count as interactive; plain text does not', async () => {

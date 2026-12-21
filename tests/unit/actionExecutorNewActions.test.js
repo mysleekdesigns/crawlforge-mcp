@@ -264,3 +264,39 @@ test('initializePage: an allowed URL passes the gate and reaches the browser', a
   assert.equal(returned, page);
   assert.ok(robotsRequests > 0, 'robots.txt should have been consulted');
 });
+
+// ── per-action error text (fix plan 1.6) ────────────────────────────────────
+
+const RAW_PLAYWRIGHT_ERROR = 'locator.click: Timeout 3000ms exceeded.\n' +
+  'Call log:\n' +
+  "  \u001b[2m- waiting for locator('aria-ref=f1e6')\u001b[22m\n" +
+  '  \u001b[2m  - element is not attached to the DOM\u001b[22m\n';
+
+async function failedActionResult(action, message) {
+  const { page } = makeFakePage(`${baseUrl}/search`);
+  const { executor } = makeExecutor(page);
+  executor.executeActionWithRefRetry = async () => { throw new Error(message); };
+  return executor.executeActionInternal(page, { retries: 0, ...action }, { id: 'chain_test' });
+}
+
+test('per-action errors: no ANSI codes, no call log, the caller\'s ref instead of the internal locator', async () => {
+  const result = await failedActionResult({ type: 'click', selector: '@e11' }, RAW_PLAYWRIGHT_ERROR);
+
+  assert.equal(result.success, false);
+  assert.ok(!result.error.includes('\u001b'), result.error);
+  assert.ok(!/Call log/.test(result.error), result.error);
+  assert.ok(!/aria-ref=/.test(result.error), result.error);
+  assert.match(result.error, /^click on selector "@e11": locator\.click: Timeout 3000ms exceeded\./);
+  // The detachment was named only in the call log; it survives as a marker.
+  assert.match(result.error, /the element was detached from the DOM: the page re-rendered it/);
+});
+
+test('per-action errors: a walk ref selector is replaced too; a CSS selector error is only cleaned', async () => {
+  const walk = await failedActionResult({ type: 'type', selector: '@e2', text: 'x' },
+    'locator.fill: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator(\'[data-cf-ref="e2"]\')\n');
+  assert.equal(walk.error, 'type on selector "@e2": locator.fill: Timeout 500ms exceeded.');
+
+  const css = await failedActionResult({ type: 'click', selector: '#missing' },
+    "locator.click: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator('#missing')\n");
+  assert.equal(css.error, 'click on selector "#missing": locator.click: Timeout 500ms exceeded.');
+});

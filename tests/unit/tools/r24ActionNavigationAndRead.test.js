@@ -52,6 +52,12 @@ const PAGES = {
   '/walled': `<html><head><title>example.com</title></head><body>
 <iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=abc"></iframe>
 </body></html>`,
+  // A login that posts back to itself: POST /login answers 302 to /login.
+  '/login': `<html><head><title>Login</title></head><body>
+<form action="/login" method="post"><input name="user"><button id="signin" type="submit">Sign in</button></form>
+<button id="push" onclick="history.pushState({}, '', location.href)">Push</button>
+<a id="hash" href="#top">Top</a>
+</body></html>`,
   '/quotes': `<html><head><title>Quotes</title></head><body>
 <nav>Top navigation</nav>
 <div class="quote"><span>First quote</span> <small>Jane Austen</small></div>
@@ -64,6 +70,12 @@ const server = http.createServer((req, res) => {
   if (req.url === '/robots.txt') {
     res.setHeader('content-type', 'text/plain');
     res.end('User-agent: *\nDisallow: /private\n');
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/login') {
+    req.resume();
+    res.writeHead(302, { location: '/login' });
+    res.end();
     return;
   }
   res.setHeader('content-type', 'text/html');
@@ -98,9 +110,10 @@ describe('2.4 — a click or submit that loads another page is a reported naviga
     assert.equal(result.url, `${BASE}/list`, 'url stays the one asked for');
     assert.equal(result.finalUrl, `${BASE}/page2`);
     assert.deepEqual(result.navigations, [
-      { url: `${BASE}/list`, finalUrl: `${BASE}/list`, httpStatus: 200 },
+      { url: `${BASE}/list`, finalUrl: `${BASE}/list`, httpStatus: 200, ms: result.navigations[0].ms },
       { url: `${BASE}/page2`, finalUrl: `${BASE}/page2`, httpStatus: 200, trigger: 'click' }
     ]);
+    assert.equal(result.actionResults[0].navigated, true, 'actionResults carry the navigated flag');
   });
 
   test('a form submit is reported the same way', async () => {
@@ -131,7 +144,49 @@ describe('2.4 — a click or submit that loads another page is a reported naviga
 
     assert.equal(result.success, false);
     assert.match(result.error, /robots/i);
-    assert.equal(result.navigations.length, 1, 'a refused move is not a navigation the chain made');
+    // Fix plan 4.4: the move is one the chain made, so it is reported, and
+    // the click that made it is the failed action.
+    assert.equal(result.navigations.length, 2);
+    assert.deepEqual(result.navigations[1], { url: `${BASE}/private`, finalUrl: `${BASE}/private`, httpStatus: 200, trigger: 'click' });
+    assert.equal(result.results.at(-1).success, false);
+    assert.equal(result.results.at(-1).errorCode, 'ROBOTS_DISALLOWED');
+  });
+
+  test('a form posted back to the same URL is a navigation (fix plan 1.2)', async () => {
+    const result = await executor.executeActionChain(`${BASE}/login`, { actions: [click('#signin')] });
+
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.finalUrl, `${BASE}/login`);
+    assert.equal(result.navigations.length, 2, JSON.stringify(result.navigations));
+    assert.equal(result.navigations[1].trigger, 'click');
+    assert.equal(result.navigations[1].url, `${BASE}/login`);
+    assert.equal(result.results[0].navigated, true);
+  });
+
+  test('a formAutoFill login carries no typed value in actionResults (fix plan 3.1)', async () => {
+    const tool = new ScrapeWithActionsTool({ actionExecutor: executor, extractContentTool, enableLogging: false });
+    const result = await tool.execute({
+      url: `${BASE}/login`,
+      actions: [{ type: 'wait', duration: 50 }],
+      formAutoFill: { fields: [{ selector: 'input[name=user]', value: 'alice-secret-42' }], submitSelector: '#signin' },
+      formats: ['text']
+    });
+
+    assert.equal(result.success, true, result.error);
+    const typed = result.actionResults.find((r) => r.type === 'type');
+    assert.equal(typed.result.typedChars, 'alice-secret-42'.length);
+    assert.doesNotMatch(JSON.stringify(result.actionResults), /alice-secret-42/);
+  });
+
+  test('pushState and a hash link load no document', async () => {
+    const result = await executor.executeActionChain(`${BASE}/login`, {
+      actions: [click('#push'), click('#hash')]
+    });
+
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.navigations.length, 1, JSON.stringify(result.navigations));
+    assert.equal(result.results[0].navigated, false);
+    assert.equal(result.results[1].navigated, false);
   });
 
   test('a fragment change is not a navigation', async () => {

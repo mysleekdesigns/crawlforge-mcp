@@ -519,12 +519,14 @@ test('withAuth: a scrape result over max_inline_chars comes back as a preview wi
     structuredContent: original,
     content: [{ type: 'text', text: JSON.stringify(original, null, 2) }]
   }));
-  const result = await handler({ url: 'https://example.com/long', max_inline_chars: 1000 });
+  const result = await handler({ url: 'https://example.com/long', max_inline_chars: 2000 });
 
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.truncated, true);
   assert.match(parsed.result_handle, /^res_/);
-  assert.equal(parsed.preview.length, 1000);
+  assert.ok(parsed.preview.length > 0 && original.content.markdown.startsWith(parsed.preview));
+  // Fix plan 6.1: the text sent, `_cost` included, is within max_inline_chars.
+  assert.ok(result.content[0].text.length <= 2000, `${result.content[0].text.length} chars sent`);
   assert.equal('content' in parsed, false, 'the big field is gone from the inline copy');
   assert.equal(parsed._cost.projected, 2, '_cost is injected after shaping');
   assert.equal(result.structuredContent.result_handle, parsed.result_handle, 'structuredContent carries the same shaped object');
@@ -550,7 +552,9 @@ test('withAuth: an internal request is never shaped, whatever its size', withTem
   assert.equal(store.list().length, 0, 'nothing stored');
 }));
 
-test('withAuth: an error result and a non-JSON text result are left alone by the seam', withTempStore(async (store) => {
+// Fix plan 4.2: a failure body can carry the whole page a chain failed on, so
+// it is shaped like a success; a non-JSON text result is still left alone.
+test('withAuth: an oversized error body is shaped; a non-JSON text result is left alone', withTempStore(async (store) => {
   const logger = makeFakeLogger();
   const auth = makeFakeAuth({ creditsOk: true, toolCost: 2 });
   const withAuth = makeWithAuth({ authManager: auth, logger });
@@ -558,13 +562,15 @@ test('withAuth: an error result and a non-JSON text result are left alone by the
   const failed = await withAuth('scrape', async () => ({
     content: [{ type: 'text', text: JSON.stringify(bigScrape()) }], isError: true
   }))({ url: 'https://example.com/long', max_inline_chars: 1000 });
-  assert.equal('result_handle' in JSON.parse(failed.content[0].text), false);
+  assert.equal(failed.isError, true);
+  assert.equal(typeof JSON.parse(failed.content[0].text).result_handle, 'string');
+  assert.equal(store.list().length, 1);
 
   const plain = await withAuth('scrape', async () => ({
     content: [{ type: 'text', text: 'x'.repeat(5000) }]
   }))({ url: 'https://example.com/long', max_inline_chars: 1000 });
   assert.equal(plain.content[0].text.length, 5000);
-  assert.equal(store.list().length, 0);
+  assert.equal(store.list().length, 1, 'the plain text was not stored');
 }));
 
 // ── ctx forwarding (MCP SDK v2 calls a tool callback with `(args, ctx)`) ──────

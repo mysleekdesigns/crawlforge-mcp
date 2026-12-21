@@ -53,9 +53,26 @@ function blockText($, $root = $('body')) {
  */
 function fallbackText(html) {
   const $ = load(html);
-  $('script, style, nav, header, footer, aside, .advertisement, .ads, .social-share').remove();
+  $('script, style, template, noscript, noframes, nav, header, footer, aside, .advertisement, .ads, .social-share').remove();
   const $main = FALLBACK_SELECTORS.map((selector) => $(selector).first()).find(($el) => $el.length > 0);
   return ($main && blockText($, $main)) || blockText($);
+}
+
+const UNRENDERED = 'template, noscript, noframes';
+
+/**
+ * The page without the elements a browser never renders as text. A
+ * `<template>` holding a `<style>` came back in the text as
+ * "p { color: white; ..." (the-internet /shadowdom, live test 2026-12-21),
+ * and a frame page's `<noframes>` read "Frames are not rendering.".
+ * @param {string} html
+ * @returns {string} the same string when there is nothing to remove
+ */
+function stripUnrendered(html) {
+  if (!/<(?:template|noscript|noframes)\b/i.test(html)) return html;
+  const $ = load(html);
+  $(UNRENDERED).remove();
+  return $.html();
 }
 
 const ExtractContentSchema = z.object({
@@ -248,10 +265,13 @@ export class ExtractContentTool {
       }
 
       result.title = pageTitle;
+      // What the text is read from; `html` stays the page as fetched, for
+      // includeRawHTML.
+      const textHtml = stripUnrendered(html);
 
       // Step 2: Process content with ContentProcessor
       const processingResult = await this.contentProcessor.processContent({
-        html,
+        html: textHtml,
         url,
         options: {
           extractStructuredData: options.extractStructuredData,
@@ -268,10 +288,10 @@ export class ExtractContentTool {
       // 509-character "Welcome" box at confidence 0.9, R16). A thin article
       // is handed to the boilerplate-removal fallback and named as such.
       const thin = processingResult.readability
-        ? isThinMainContent(processingResult.readability.content, html)
+        ? isThinMainContent(processingResult.readability.content, textHtml)
         : null;
       if (thin) {
-        processingResult.fallback_content = this.contentProcessor.extractFallbackContent(html);
+        processingResult.fallback_content = this.contentProcessor.extractFallbackContent(textHtml);
       }
       if (processingResult.readability && !thin) {
         // Readability's article HTML and its textContent are a second and a
@@ -297,7 +317,7 @@ export class ExtractContentTool {
         }
       } else if (processingResult.fallback_content) {
         result.content = {
-          text: fallbackText(html)
+          text: fallbackText(textHtml)
         };
         result.extractionMethod = 'fallback_boilerplate_removal';
         result.fallback_reason = thin
@@ -308,7 +328,7 @@ export class ExtractContentTool {
       } else {
         // Last resort: extract text from HTML
         result.content = {
-          text: HTMLCleaner.extractTextWithFormatting(html, {
+          text: HTMLCleaner.extractTextWithFormatting(textHtml, {
             preserveLineBreaks: true,
             preserveParagraphs: true,
             includeLinks: false,
@@ -402,7 +422,9 @@ export class ExtractContentTool {
   extractTitleFromHTML(html) {
     const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
     // Decode entities: MDN's <table> page is titled "&lt;table&gt; ...".
-    return titleMatch ? load(titleMatch[1], null, false).root().text().trim() : null;
+    // Inner whitespace collapsed, as pageTitle does; an empty title is null.
+    const title = titleMatch ? load(titleMatch[1], null, false).root().text().replace(/\s+/g, ' ').trim() : '';
+    return title || null;
   }
 
   /**

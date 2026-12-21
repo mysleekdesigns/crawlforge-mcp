@@ -53,8 +53,26 @@ ${load >= 2 ? '<button id="ok">present from the second load on</button>' : ''}
 <script>setTimeout(() => { lateEnabled.disabled = false; }, 700);</script>
 </body></html>`;
 
+// Fix plan 3.1/3.2: what `type` may and may not type into. Each control echoes
+// its content into #echo, so a type that landed is visible in finalHtml.
+const TYPING_FIXTURE = `<html><body style="margin:0">
+<h3 id="heading">Dropdown List</h3>
+<a id="link" href="#x">a link</a>
+<input id="ro" readonly value="fixed">
+<input id="off" disabled>
+<input id="field" oninput="echo.textContent = this.value">
+<textarea id="area" oninput="echo.textContent = this.value"></textarea>
+<div id="ce" contenteditable="true" oninput="echo.textContent = this.textContent"></div>
+<div id="rt" role="textbox" tabindex="0" onkeydown="echo.textContent += event.key"></div>
+<div id="echo"></div>
+</body></html>`;
+
 const server = http.createServer((req, res) => {
   res.setHeader('content-type', 'text/html');
+  if (req.url === '/typing') {
+    res.end(TYPING_FIXTURE);
+    return;
+  }
   if (req.url === '/page2') {
     res.end('<html><body><h1 id="page2marker">Page Two</h1></body></html>');
     return;
@@ -236,6 +254,41 @@ describe('ActionExecutor against real Playwright APIs', { skip: !browser && 'Chr
       assert.notEqual(action.recovered, true);
     });
   });
+});
+
+describe('type only types into something that takes text (fix plan 3.1, 3.2)', { skip: !browser && 'Chromium not installed' }, () => {
+  const typeInto = (executor, selector) => executor.executeActionChain(`${BASE}/typing`, {
+    actions: [{ type: 'type', selector, text: 'hunter2pass', timeout: 3000 }]
+  });
+
+  for (const [selector, kind] of [['#heading', 'a <h3>'], ['#link', 'a <a>'], ['#ro', 'a read-only <input>'], ['#off', 'a disabled <input>']]) {
+    test(`${selector} fails fast, names the element, and is not recovered`, async () => {
+      await withExecutor(async (executor) => {
+        const result = await typeInto(executor, selector);
+        const action = result.results[0];
+        assert.equal(result.success, false);
+        assert.equal(action.success, false);
+        assert.match(action.error, new RegExp(`^type on "${selector}": the element is ${kind}, not a text field`));
+        assert.notEqual(action.recovered, true, 'no recovery strategy typed into it again');
+        // The type strategy waits 500 ms before retyping; failing well under
+        // a second shows recovery was skipped.
+        assert.ok(action.executionTime < 1000, `took ${action.executionTime}ms`);
+        assert.doesNotMatch(result.finalHtml || '', /hunter2pass/);
+      });
+    });
+  }
+
+  for (const [selector, echoed] of [['#field', 'hunter2pass'], ['#area', 'hunter2pass'], ['#ce', 'hunter2pass'], ['#rt', 'hunter2pass']]) {
+    test(`${selector} still takes the text, and the result reports a count, not the text`, async () => {
+      await withExecutor(async (executor) => {
+        const result = await typeInto(executor, selector);
+        assert.equal(result.success, true, result.error);
+        assert.deepEqual(result.results[0].result, { selector, typedChars: 11, cleared: false });
+        assert.equal(result.results[0].navigated, false);
+        assert.match(result.finalHtml, new RegExp(`<div id="echo">${echoed}</div>`));
+      });
+    });
+  }
 });
 
 /**

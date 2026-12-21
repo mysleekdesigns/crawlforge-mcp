@@ -47,8 +47,41 @@ const PAGES = {
   '/stale': `<html><body style="margin:0">
 <button id="gone">still here</button>
 </body></html>`,
-  '/page2': '<html><body><h1 id="page2marker">Page Two</h1></body></html>'
+  '/page2': '<html><body><h1 id="page2marker">Page Two</h1></body></html>',
+  // A multi-select: @e1 is the listbox, @e2..@e4 its options (fix plan 1.4).
+  '/multi': `<html><body style="margin:0">
+<label for="cars">Cars</label>
+<select id="cars" multiple onchange="picked.textContent = Array.from(this.selectedOptions, (o) => o.value).join(',')">
+<option value="volvo">Volvo</option><option value="saab">Saab</option><option value="audi">Audi</option>
+</select>
+<div id="picked"></div>
+</body></html>`,
+  // Fix plan 5.6: the search box goes, and 300 ms later a typeahead combobox
+  // of the same name takes its place, as Wikipedia's does.
+  '/swap-late': swapLatePage('Search'),
+  // The same swap, but the replacement has another name: not the same field.
+  '/swap-renamed': swapLatePage('Find')
 };
+
+function swapLatePage(newName) {
+  return `<html><body style="margin:0">
+<input type="search" id="q" aria-label="Search">
+<button id="swap" onclick="swapLater()">Swap</button>
+<div id="echo"></div>
+<script>
+  function swapLater() {
+    q.remove();
+    setTimeout(() => {
+      const box = document.createElement('input');
+      box.setAttribute('role', 'combobox');
+      box.setAttribute('aria-label', ${JSON.stringify(newName)});
+      box.oninput = () => { echo.textContent = 'typed:' + box.value; };
+      document.body.prepend(box);
+    }, 300);
+  }
+</script>
+</body></html>`;
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === '/robots.txt') {
@@ -172,6 +205,64 @@ describe('ActionExecutor snapshot refs', { skip: !browser && 'Chromium not insta
       // opens with a fixed 1000ms delay, so anything under that proves the
       // action failed instead of spending the recovery budget.
       assert.ok(failed.executionTime < 900, `expected a prompt failure, took ${failed.executionTime}ms`);
+    });
+  });
+
+  test('5.6: a searchbox ref types into the combobox of the same name that replaced it', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/swap-late`, {
+        actions: [
+          { type: 'snapshot' },
+          { type: 'click', selector: '#swap' },
+          { type: 'type', selector: '@e1', text: 'hello', retries: 0 }
+        ]
+      });
+
+      assert.match(result.results[0].result.tree, /@e1 \[searchbox\] "Search"/);
+      assert.equal(result.success, true, result.error);
+      assert.match(result.finalHtml, /<div id="echo">typed:hello<\/div>/);
+    });
+  });
+
+  test('5.6: a replacement with another name fails as a stale ref, not a timeout', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/swap-renamed`, {
+        actions: [
+          { type: 'snapshot' },
+          { type: 'click', selector: '#swap' },
+          { type: 'type', selector: '@e1', text: 'hello', retries: 0, timeout: 8000, continueOnError: true }
+        ]
+      });
+
+      const failed = result.results[2];
+      assert.equal(failed.success, false);
+      assert.match(failed.error, /Element ref @e1 named an element the page replaced after the snapshot; take a new snapshot, or use a CSS selector\./);
+      assert.ok(failed.executionTime < 4000, `the re-find waits about 2 s, not the 8 s timeout: ${failed.executionTime}ms`);
+    });
+  });
+
+  test('a multi-select listbox ref selects several values', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/multi`, {
+        actions: [{ type: 'snapshot' }, { type: 'select', selector: '@e1', values: ['volvo', 'audi'] }]
+      });
+
+      assert.equal(result.success, true, result.error);
+      assert.match(result.results[0].result.tree, /@e1 \[listbox\] "Cars"/);
+      assert.deepEqual(result.results[1].result.selected, ['volvo', 'audi']);
+      assert.match(result.finalHtml, /<div id="picked">volvo,audi<\/div>/);
+    });
+  });
+
+  test('an option ref selects on the select that holds it', async () => {
+    await withExecutor(async (executor) => {
+      const result = await executor.executeActionChain(`${BASE}/multi`, {
+        actions: [{ type: 'snapshot' }, { type: 'select', selector: '@e3', values: ['saab', 'audi'], retries: 0 }]
+      });
+
+      assert.equal(result.success, true, result.error);
+      assert.match(result.results[0].result.tree, /@e3 \[option\] "Saab"/);
+      assert.deepEqual(result.results[1].result.selected, ['saab', 'audi']);
     });
   });
 });

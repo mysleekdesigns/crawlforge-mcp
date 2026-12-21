@@ -56,6 +56,7 @@ import {
   DEFAULT_REPLACE_STYLE
 } from 'crawlforge-extractors';
 import { fenceUntrusted } from '../utils/untrustedContent.js';
+import { BROWSER_SESSION_CONTENT_OPERATIONS } from './inlineThreshold.js';
 
 /** What the model-backed PERSON/LOCATION pass adds to a call's price. */
 export const REDACT_PII_MODEL_CREDITS = 3;
@@ -131,10 +132,14 @@ export const REDACT_PII_PARAM = {
 };
 
 /**
- * Where each tool keeps the text a redaction must cover. `[]` walks an array.
- * Every path listed is redacted, not just the first one that matches — a
- * single unredacted copy (extract_content's `readability.textContent`, say)
- * would defeat the whole feature.
+ * The tools that offer `redact_pii`, each with its PRIMARY text paths: the
+ * page text the model pass (PERSON/LOCATION) reads. `[]` walks an array.
+ *
+ * The regex pass does not use these: it walks every string leaf of the
+ * result (`redactLeaves`), as the website's REST surface does. A path list
+ * for it left link texts, metadata, LLM-extracted JSON and scrape_with_actions'
+ * default json output unredacted (live test 2026-12-21, fix plan 3.3); walking
+ * the whole result is what keeps a field added later from escaping.
  */
 export const REDACTION_TOOLS = Object.freeze({
   scrape: [
@@ -149,13 +154,37 @@ export const REDACTION_TOOLS = Object.freeze({
   batch_scrape: ['results[].content.text', 'results[].content.html', 'results[].content.markdown'],
   crawl_deep: ['results[].content'],
   stealth_mode: ['content.text', 'content.html', 'content.markdown'],
-  scrape_with_actions: ['content.text', 'content.html', 'content.markdown'],
+  scrape_with_actions: ['content.text', 'content.html', 'content.markdown', 'content.json.finalContent.text'],
   process_document: ['content.text', 'content.html', 'content.extractedContent'],
   search_web: [
     'results[].snippet', 'results[].htmlSnippet',
     'results_by_query[].results[].snippet', 'results_by_query[].results[].htmlSnippet'
-  ]
+  ],
+  // Only the operations that hand back page content (REDACTION_GATES).
+  browser_session: ['content.markdown', 'content.text', 'content.html', 'snapshot.tree']
 });
+
+/**
+ * Tools whose operations do not all return page content. open, screenshot,
+ * close and list return a session id, an expiry or an image resource: they are
+ * neither redacted nor surcharged, and get no `redaction` block.
+ */
+const REDACTION_GATES = Object.freeze({
+  browser_session: (params) => BROWSER_SESSION_CONTENT_OPERATIONS.has(params?.operation)
+});
+
+/**
+ * Whether redaction applies to this call at all: the tool offers `redact_pii`
+ * and, for a gated tool, this operation returns content. Says nothing about
+ * whether the caller asked for it.
+ * @param {string} toolName
+ * @param {object} [params]
+ */
+export function redactionApplies(toolName, params) {
+  if (!(toolName in REDACTION_TOOLS)) return false;
+  const gate = REDACTION_GATES[toolName];
+  return gate ? gate(params) : true;
+}
 
 /**
  * Normalise the raw `redact_pii` param into what the two passes need, or null
@@ -212,12 +241,66 @@ export function resolveRedaction(raw) {
  * @returns {0 | 3}
  */
 export function redactionSurcharge(toolName, params) {
-  if (!(toolName in REDACTION_TOOLS)) return 0;
+  if (!redactionApplies(toolName, params)) return 0;
   const resolved = resolveRedaction(params?.redact_pii);
   return resolved && resolved.modelEntities.length > 0 ? REDACT_PII_MODEL_CREDITS : 0;
 }
 
 // ── Text routing ─────────────────────────────────────────────────────────────
+
+/**
+ * Keys whose string value names the request or the result rather than
+ * carrying page text: the URL that was fetched, where it ended up, a link the
+ * page listed, the handle a stored result is read back by. Copied from the
+ * website's `src/lib/tools/pii.ts` so both surfaces leave the same strings
+ * alone. Only a string at one of these keys is skipped; an object or array
+ * under the same name is still walked.
+ */
+const ADDRESS_KEYS = new Set([
+  'url', 'finalUrl', 'start_url', 'query', 'href', 'link', 'canonical_url', 'formattedUrl',
+  'displayLink', 'cacheId', 'result_handle', 'batch_id', 'id', 'view', 'view_path'
+]);
+
+/** The server's own blocks: billing, cache and the redaction report itself. */
+const SERVER_BLOCKS = new Set(['_cost', 'cache', 'redaction']);
+
+/** A data URI or a long base64 run (a screenshot, a logo): never rewritten. */
+function isBinaryString(value) {
+  if (/^data:[^,]{0,200},/i.test(value)) return true;
+  return value.length >= 200 && /^[A-Za-z0-9+/\r\n]+={0,2}$/.test(value);
+}
+
+/**
+ * Run the regex pass over every string leaf under `node`, in place.
+ * @param {object|Array} node
+ * @param {{ entities: string[], replaceStyle: string }} resolved
+ * @param {Record<string, number>} counts mutated
+ */
+function redactLeaves(node, resolved, counts) {
+  const redactString = (value) => {
+    if (isBinaryString(value)) return value;
+    const { text, redaction } = redactPii(value, {
+      entities: resolved.entities,
+      replaceStyle: resolved.replaceStyle
+    });
+    for (const [entity, n] of Object.entries(redaction.entities)) counts[entity] = (counts[entity] || 0) + n;
+    return text;
+  };
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      if (typeof node[i] === 'string') node[i] = redactString(node[i]);
+      else if (node[i] && typeof node[i] === 'object') redactLeaves(node[i], resolved, counts);
+    }
+    return;
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (typeof value === 'string') {
+      if (!ADDRESS_KEYS.has(key)) node[key] = redactString(value);
+    } else if (value && typeof value === 'object' && !SERVER_BLOCKS.has(key)) {
+      redactLeaves(value, resolved, counts);
+    }
+  }
+}
 
 /** "results[].content.text" -> ["results", "[]", "content", "text"]. */
 function segmentsOf(path) {
@@ -355,15 +438,14 @@ async function askModel(complete, text, wanted) {
  * @param {{ complete?: (prompt: string, options: object) => Promise<{ text: string }> }} deps
  * @returns {Promise<{ redacted: boolean, modelRan: boolean }>}
  */
-export async function applyRedaction(toolName, resultObject, params, { complete } = {}) {
+export async function applyRedaction(toolName, resultObject, params, { complete, failed = false } = {}) {
   const paths = REDACTION_TOOLS[toolName];
   const resolved = resolveRedaction(params?.redact_pii);
-  if (!paths || !resolved) return { redacted: false, modelRan: false };
+  if (!paths || !resolved || !redactionApplies(toolName, params)) return { redacted: false, modelRan: false };
   if (!resultObject || typeof resultObject !== 'object' || Array.isArray(resultObject)) {
     return { redacted: false, modelRan: false };
   }
 
-  const targets = collectTexts(resultObject, paths);
   const counts = {};
   const warnings = [];
 
@@ -371,21 +453,18 @@ export async function applyRedaction(toolName, resultObject, params, { complete 
   // to do (`entities: ['PERSON']`). `redactPii` reads an EMPTY array as "all
   // four", so passing one through would redact everything a caller who asked
   // for one model-only class never asked to lose.
-  if (resolved.entities.length > 0) {
-    for (const target of targets) {
-      const { text, redaction } = redactPii(target.text, {
-        entities: resolved.entities,
-        replaceStyle: resolved.replaceStyle
-      });
-      for (const [entity, n] of Object.entries(redaction.entities)) counts[entity] = (counts[entity] || 0) + n;
-      // What the model pass reads, so the fence never wraps unredacted text.
-      target.text = text;
-      target.set(text);
-    }
-  }
+  if (resolved.entities.length > 0) redactLeaves(resultObject, resolved, counts);
+
+  // Collected after the regex pass: what the model reads is already
+  // regex-redacted, so the fence never wraps unredacted text.
+  const targets = collectTexts(resultObject, paths);
 
   let modelRan = false;
-  if (resolved.modelEntities.length > 0 && typeof complete === 'function') {
+  // A failed call is charged nothing, so it buys no model pass either (fix
+  // plan 4.2): its body still carries page text, and gets the regex pass.
+  if (failed && resolved.modelEntities.length > 0) {
+    warnings.push(`redact_pii: the call failed, so ${resolved.modelEntities.join(' and ')} were not looked for; the result carries the regex redactions only`);
+  } else if (resolved.modelEntities.length > 0 && typeof complete === 'function') {
     let budget = MODEL_BUDGET_CHARS;
     let capped = false;
     let failure = null;
@@ -417,6 +496,9 @@ export async function applyRedaction(toolName, resultObject, params, { complete 
       warnings.push(`redact_pii: no model answered, so ${resolved.modelEntities.join(' and ')} were not redacted (${failure.message}); the model surcharge was not charged`);
     } else if (failure) {
       warnings.push(`redact_pii: the model pass stopped early (${failure.message}); the text it did not reach carries the regex redactions only`);
+    }
+    if (modelRan) {
+      warnings.push(`redact_pii: ${resolved.modelEntities.join(' and ')} were looked for in the main page text only; other fields carry the regex redactions`);
     }
     if (capped) {
       warnings.push(`redact_pii: the model pass read at most ${MODEL_TEXT_CHARS} characters per text, ${MODEL_BUDGET_CHARS} in total and ${MODEL_MAX_PASSES} texts; text beyond that carries the regex redactions only`);
@@ -455,15 +537,15 @@ export async function applyRedaction(toolName, resultObject, params, { complete 
  * @param {string} toolName
  * @param {object} resultObject
  * @param {object} params
- * @param {{ mcpServer?: object|null }} [deps]
+ * @param {{ mcpServer?: object|null, failed?: boolean }} [deps] - failed: regex pass only
  */
-export async function runRedactionStage(toolName, resultObject, params, { mcpServer = null } = {}) {
+export async function runRedactionStage(toolName, resultObject, params, { mcpServer = null, failed = false } = {}) {
   const resolved = resolveRedaction(params?.redact_pii);
-  const complete = resolved && resolved.modelEntities.length > 0
+  const complete = !failed && resolved && resolved.modelEntities.length > 0
     ? async (prompt, options) => {
       const { SamplingClient } = await import('../core/SamplingClient.js');
       return new SamplingClient({ mcpServer }).complete(prompt, options);
     }
     : undefined;
-  return applyRedaction(toolName, resultObject, params, { complete });
+  return applyRedaction(toolName, resultObject, params, { complete, failed });
 }

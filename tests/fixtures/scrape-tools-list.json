@@ -602,7 +602,7 @@
         "additionalProperties": {}
       },
       "preview": {
-        "description": "The first max_inline_chars characters of the view named by view_path (or of the pretty-printed JSON)",
+        "description": "The start of the view named by view_path (or of the pretty-printed JSON), as much as fits with the rest of the response within max_inline_chars",
         "type": "string"
       },
       "result_handle": {
