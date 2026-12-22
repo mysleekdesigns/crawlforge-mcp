@@ -5,6 +5,16 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.27.2] - 2026-12-22
+
+### Security
+- **A webhook address is reported as its host only.** Anyone holding a
+  Slack-style webhook URL can post to it, and the secret is in the path, which
+  the 6.27.1 masking does not cover. A URL under any parameter named `webhook`,
+  `webhookUrl` or similar now reaches the usage report as
+  `https://hooks.slack.com/[redacted]`, in the error message too. The webhook
+  itself is called as before.
+
 ## [6.27.1] - 2026-12-22
 
 ### Security
