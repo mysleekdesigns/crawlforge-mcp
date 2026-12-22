@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { RedditSearchTool } from '../../src/tools/search/redditSearch.js';
 import { FALLBACK_HINTS } from '../../src/server/fallbackHints.js';
+import { makeWithAuth } from '../../src/server/withAuth.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures & fetch stub
@@ -169,13 +170,12 @@ describe('RedditSearchTool — validation & routing', () => {
     stubFetch((url) => String(url).includes('arctic-shift')
       ? errResponse(500, 'Internal Server Error')
       : okResponse({ data: [RAW_POST], error: null }));
-    const tool = new RedditSearchTool();
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
     const res = await tool.execute({ query: 'switches', subreddit: 'MechanicalKeyboards' });
     assert.equal(res.source, 'pullpush');
     assert.match(res.fallback_used, /arctic_shift: HTTP 500/);
-    assert.equal(requests.length, 2);
-    assert.match(requests[0].url.hostname, /arctic-shift/);
-    assert.equal(requests[1].url.hostname, 'api.pullpush.io');
+    assert.deepEqual(requests.map((r) => /arctic-shift/.test(r.url.hostname)), [true, true, true, true, false],
+      'Arctic Shift and its three retries, then PullPush');
   });
 
   // PullPush's policy 429 is a refusal, not a throttle: it is not retried, so
@@ -184,17 +184,17 @@ describe('RedditSearchTool — validation & routing', () => {
     stubFetch((url) => String(url).includes('arctic-shift')
       ? errResponse(500, 'Internal Server Error')
       : ({ ...errResponse(429), json: async () => ({ error: 'This website does not provide free scraping resources for agents' }) }));
-    const tool = new RedditSearchTool();
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
     await assert.rejects(
       () => tool.execute({ query: 'switches', subreddit: 'MechanicalKeyboards' }),
       /arctic_shift: HTTP 500.*pullpush: rate limited \(429\)/s,
     );
-    assert.equal(requests.length, 2, 'one Arctic Shift request, one PullPush request, no retry');
+    assert.equal(requests.filter((r) => r.url.hostname === 'api.pullpush.io').length, 1, 'one PullPush request, no retry');
   });
 
   test('thread mode has no second source', async () => {
     stubFetch(() => errResponse(500, 'Internal Server Error'));
-    const tool = new RedditSearchTool();
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
     await assert.rejects(
       () => tool.execute({ mode: 'thread', link_id: '1twm1zh' }),
       /arctic_shift: HTTP 500/,
@@ -204,7 +204,7 @@ describe('RedditSearchTool — validation & routing', () => {
 
   test('a failing archive surfaces its own error', async () => {
     stubFetch(() => errResponse(503, 'Service Unavailable'));
-    const tool = new RedditSearchTool();
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
     await assert.rejects(
       () => tool.execute({ query: 'x', subreddit: 'foo' }),
       /All Reddit sources failed.*arctic_shift.*503/s,
@@ -229,12 +229,12 @@ describe('RedditSearchTool — validation & routing', () => {
 
   test('forced source does not fall back', async () => {
     stubFetch(() => errResponse(500, 'Internal Server Error'));
-    const tool = new RedditSearchTool();
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
     await assert.rejects(
       () => tool.execute({ query: 'x', subreddit: 'foo', source: 'arctic_shift' }),
       /All Reddit sources failed — arctic_shift: HTTP 500/,
     );
-    assert.equal(requests.length, 1, 'no PullPush attempt when a source is forced');
+    assert.ok(requests.every((r) => /arctic-shift/.test(r.url.hostname)), 'no PullPush attempt when a source is forced');
   });
 });
 
@@ -447,7 +447,7 @@ describe('RedditSearchTool — PullPush specifics & errors', () => {
       () => tool.execute({ subreddit: 'foo', source: 'arctic_shift' }),
       /rate limited \(429\), retry in 16s/,
     );
-    assert.equal(requests.length, 2, 'one retry, then gives up');
+    assert.equal(requests.length, 4, 'three retries, then gives up');
   });
 
   test('every request identifies itself with a User-Agent (Arctic Shift throttles UA-less clients)', async () => {
@@ -470,7 +470,7 @@ describe('RedditSearchTool — PullPush specifics & errors', () => {
     );
   });
 
-  test('transient 429 recovers on the single retry', async () => {
+  test('transient 429 recovers on a retry', async () => {
     let calls = 0;
     stubFetch(() => (++calls === 1 ? errResponse(429, 'Too Many Requests') : okResponse({ data: [RAW_POST] })));
     const tool = new RedditSearchTool({ retryDelayMs: 0 });
@@ -764,13 +764,13 @@ describe('reddit_search Reddit-wide keyword search', () => {
       if (id === 'aaa111') return errResponse(500, 'Internal Server Error');
       return okResponse({ data: [{ ...RAW_COMMENT, id: `c_${id}` }, { ...RAW_COMMENT, id: `d_${id}` }] });
     });
-    const tool = new RedditSearchTool({ searchAdapter: adapter });
+    const tool = new RedditSearchTool({ retryDelayMs: 0, searchAdapter: adapter });
 
     const result = await tool.execute({ query: 'switches', mode: 'comments', limit: 2 });
 
     assert.equal(result.count, 2);
     assert.equal(result.posts_searched, 1, 'limit reached after the first successful post');
-    assert.equal(requests.length, 2, 'third post never searched');
+    assert.deepEqual(requests.map((r) => r.url.searchParams.get('link_id')), ['aaa111', 'aaa111', 'bbb222'], 'one retry for the failing post; third post never searched');
     assert.match(result.notes.join('\n'), /1 discovered post\(s\) could not be searched: aaa111/);
   });
 
@@ -790,6 +790,81 @@ describe('reddit_search Reddit-wide keyword search', () => {
       () => tool.execute({ query: 'x', subreddit: 'y', mode: 'posts', source: 'web_discovery', limit: 10 }),
       /only serves unscoped keyword searches/
     );
+  });
+});
+
+// ERROR_EXPORT_FIX_PLAN_2026_12_22 Phase 1 (website repo).
+describe('an archive outage is never an empty success', () => {
+  const listing = { subreddit: 'HelpMeFind', after: '1796383461', limit: 100 };
+  const withText = (response, body) => ({ ...response, text: async () => body });
+  const throttled = () => withText(errResponse(422, 'Unprocessable Entity'), JSON.stringify({ error: 'Timeout. Maybe slow down a bit' }));
+  const isArctic = (url) => String(url).includes('arctic-shift');
+  /** The error result a client gets, through the real wrapper. */
+  const asSent = async (params) => {
+    const withAuth = makeWithAuth({
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      authManager: {
+        isCreatorMode: () => true, getToolCost: () => 0, checkCredits: async () => true,
+        projectCost: () => ({ projected: 0, note: 'test' }), reportUsage: async () => {},
+      },
+    });
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
+    const handler = withAuth('reddit_search', async (p) => {
+      try { return { content: [{ type: 'text', text: JSON.stringify(await tool.execute(p)) }] }; }
+      catch (error) { return { content: [{ type: 'text', text: `Reddit search failed: ${error.message}` }], isError: true }; }
+    });
+    return (await handler(params)).content[0].text;
+  };
+
+  test('fails when Arctic Shift is down and PullPush finds nothing', async () => {
+    stubFetch((url) => (isArctic(url) ? errResponse(500, 'Internal Server Error') : okResponse({ data: [] })));
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
+    await assert.rejects(() => tool.execute(listing), /pullpush: found nothing, which does not prove there is nothing/);
+  });
+
+  test('an empty answer from Arctic Shift, or from a PullPush the caller chose, is still a result', async () => {
+    stubFetch(() => okResponse({ data: [] }));
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
+    assert.equal((await tool.execute(listing)).count, 0);
+    assert.equal((await tool.execute({ ...listing, source: 'pullpush' })).count, 0);
+  });
+
+  test('an empty Arctic Shift answer after the official API failed is still a result', async () => {
+    stubFetch(() => okResponse({ data: [] }));
+    const officialAdapter = { searchPosts: async () => { throw new Error('401'); } };
+    const tool = new RedditSearchTool({ retryDelayMs: 0, redditClientId: 'id', redditClientSecret: 'x', officialAdapter });
+    const result = await tool.execute(listing);
+    assert.equal(result.source, 'arctic_shift');
+    assert.equal(result.count, 0);
+  });
+
+  test('a throttled listing recovers on the third retry', async () => {
+    let calls = 0;
+    stubFetch(() => (++calls < 4 ? throttled() : okResponse({ data: [RAW_POST] })));
+    const tool = new RedditSearchTool({ retryDelayMs: 0 });
+    assert.equal((await tool.execute(listing)).source, 'arctic_shift');
+    assert.deepEqual(new RedditSearchTool().retryDelaysMs, [2000, 5000, 8000]);
+  });
+
+  test('a challenge page is not put in the message', async () => {
+    stubFetch((url) => (isArctic(url) ? throttled()
+      : withText(errResponse(403, 'Forbidden'), '<!DOCTYPE html><title>Just a moment...</title>')));
+    const text = await asSent(listing);
+    assert.match(text, /pullpush: HTTP 403 Forbidden\./);
+    assert.doesNotMatch(text, /</);
+  });
+
+  test('a scoped failure is told to retry the same call, not to add the scope it has', async () => {
+    stubFetch(() => throttled());
+    const text = await asSent(listing);
+    assert.match(text, /Next step: The Reddit archive is overloaded or down.*same after/s);
+    assert.equal(text.match(/Next step:/g).length, 1);
+    assert.doesNotMatch(text, /Add subreddit or author/);
+  });
+
+  test('a request the archive refused is not told to retry', async () => {
+    stubFetch(() => withText(errResponse(400, 'Bad Request'), JSON.stringify({ error: "invalid 'after'" })));
+    assert.match(await asSent(listing), /Next step: The archive refused the request itself/);
   });
 });
 

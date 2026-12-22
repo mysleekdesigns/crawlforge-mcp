@@ -5,6 +5,22 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.27.3] - 2026-12-22
+
+### Fixed
+- **`reddit_search` no longer reports an archive outage as "no posts".** When
+  Arctic Shift failed and the PullPush fallback found nothing, the call
+  succeeded with 0 results, though PullPush has gaps and proves nothing. It is
+  now an error. An empty answer from Arctic Shift itself, or from a `pullpush`
+  you asked for, is still a result.
+- **It tries longer before giving up.** A server error is retried like a
+  throttle, and retries wait 2, 5 and 8 seconds instead of one wait of 3, with
+  the whole search kept to about 50 seconds.
+- **The next step fits the failure.** A scoped search is told to wait a minute
+  and send the same call again with the same `after`, not to "Add subreddit or
+  author". A request the archive refused is told to fix the parameter. A
+  Cloudflare challenge page is no longer pasted into the message.
+
 ## [6.27.2] - 2026-12-22
 
 ### Security
