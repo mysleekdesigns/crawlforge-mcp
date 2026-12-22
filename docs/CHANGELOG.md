@@ -5,6 +5,17 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.27.0] - 2026-12-22
+
+### Added
+- **A failed call now says why in your CrawlForge dashboard.** Failures are
+  still free. Since 6.22.0 they were not logged at all; the server now reports
+  each one at 0 credits with an error code, the error message (up to 500
+  characters) and the target's HTTP status. Before it is sent, the message loses
+  secrets and typed text from the call's own parameters, key-shaped strings,
+  credentials in URLs, and local file paths. A report that cannot be delivered
+  is dropped, and the call never waits for it.
+
 ## [6.26.1] - 2026-12-21
 
 ### Fixed
