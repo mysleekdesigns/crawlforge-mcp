@@ -41,8 +41,7 @@ export function describeFailure(parsed, text, params) {
   const code = [parsed?.code, parsed?.error_code, parsed?.error?.code].find((c) => typeof c === 'string' && c)
     ?? preflightRefusal()
     ?? CODE_BY_CLASS[classifyError(parsed, text)?.cls];
-  const message = params?.redact_pii ? '' : maskMessage(cleanErrorText([...new Set(errorStrings(parsed, text))].join(' | ')), params)
-    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => auditUrl(url))
+  const message = params?.redact_pii ? '' : auditUrl(maskMessage(cleanErrorText([...new Set(errorStrings(parsed, text))].join(' | ')), params))
     .slice(0, MAX_MESSAGE_CHARS);
   const status = parsed?.status ?? parsed?.statusCode;
   return {

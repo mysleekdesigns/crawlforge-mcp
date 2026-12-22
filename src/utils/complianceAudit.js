@@ -42,21 +42,23 @@ export function apiKeyId(apiKey) {
  * `access_token`, `api_key`, `key`, `sig`, `X-Amz-Signature`, `password`,
  * `PHPSESSID`, `authorization`. `author` and `keyword` are not.
  */
-const CREDENTIAL_PARAM_RE = /token|secret|passw|signature|credential|sess(?:ion|id)|api[_-]?key|access[_-]?key|private[_-]?key|jwt|auth(?!or(?!i[sz]))|^(?:key|sig|sid|pwd|pass)$/i;
+const CREDENTIAL_PARAM_RE = /token|secret|passw|signature|credential|cookie|login|prox(?:y|ies)|sess(?:ion|id)|api[_-]?key|access[_-]?key|private[_-]?key|jwt|auth(?!or(?!i[sz]))|^(?:key|sig|sid|pwd|pass)$/i;
 
 /**
  * A URL as a row may keep it: `user:password@` removed, and the value of every
- * query parameter named like a credential replaced. The path and every other
- * parameter stay as they were sent. Matching is by name, so a credential under
- * a name that says nothing (`?k=`, or one carried in the path) is not caught.
+ * query or fragment parameter named like a credential replaced. The path and
+ * every other parameter stay as they were sent. Works on a URL alone or inside
+ * a longer text. Matching is by name, so a credential under a name that says
+ * nothing (`?k=`, or one carried in the path) is not caught. The website's
+ * src/lib/security/mask-url-secrets.ts is the same rule; change both.
  * @param {string} url
  * @returns {string}
  */
 export function auditUrl(url) {
   if (typeof url !== 'string') return url;
   return url
-    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#@]*@/i, '$1')
-    .replace(/([?&])([^=&#]+)=[^&#]*/g, (pair, separator, name) => (
+    .replace(/(:\/\/)[^\s/?#"'<>]*@/g, '$1')
+    .replace(/([?&#])([^=&#?\s]+)=[^&#\s"'<>]*/g, (pair, separator, name) => (
       CREDENTIAL_PARAM_RE.test(name) ? `${separator}${name}=[redacted]` : pair
     ));
 }

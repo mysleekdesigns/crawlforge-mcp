@@ -100,6 +100,17 @@ describe('recordStealthEscalation', () => {
     assert.equal(auditUrl('not a url'), 'not a url');
   });
 
+  test('auditUrl covers a fragment, an @ in the password, and URLs inside text', () => {
+    assert.equal(auditUrl('https://a.io/cb#access_token=abc&state=1'), 'https://a.io/cb#access_token=[redacted]&state=1');
+    assert.equal(auditUrl('https://bob:p@ss@a.io/x'), 'https://a.io/x');
+    assert.equal(
+      auditUrl('Compare https://a.io/?key=abc with "https://bob:pw@b.io/?q=1", then mail jo@c.io'),
+      'Compare https://a.io/?key=[redacted] with "https://b.io/?q=1", then mail jo@c.io'
+    );
+    const once = auditUrl('https://a.io/?token=abc');
+    assert.equal(auditUrl(once), once);
+  });
+
   test('no key records anonymous; a missing engine records null', () => {
     const row = recordStealthEscalation({ url: 'https://example.com/c', tool: 'stealth_mode' });
     assert.equal(row.apiKeyId, 'anonymous');

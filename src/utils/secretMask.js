@@ -10,6 +10,7 @@
  */
 
 import { redactPii } from 'crawlforge-extractors';
+import { auditUrl } from './complianceAudit.js';
 
 const SECRET_KEYS_RE = /api[_-]?key|apikey|x-api-key|password|passwd|secret|token|authorization|auth|credential|login|formautofill|private[_-]?key|access[_-]?key|proxy_url|proxyurl|^proxies$|cookie/i;
 
@@ -114,6 +115,24 @@ export function maskLocalPaths(obj, depth = 0) {
       result[key] = key === 'source' && localSource ? maskPath(value) : maskLocalPaths(value, depth + 1);
     }
     return result;
+  }
+  return obj;
+}
+
+/**
+ * Deep-clone obj with the credentials in every URL removed (see `auditUrl`).
+ * For the usage report: maskSecrets matches key names, and a token in a URL
+ * sits under `url`. Does NOT mutate the original.
+ * @param {*} obj
+ * @param {number} depth - internal recursion guard
+ * @returns {*}
+ */
+export function maskUrlSecrets(obj, depth = 0) {
+  if (depth > 10) return obj;
+  if (typeof obj === 'string') return auditUrl(obj);
+  if (Array.isArray(obj)) return obj.map(item => maskUrlSecrets(item, depth + 1));
+  if (obj !== null && typeof obj === 'object') {
+    return Object.fromEntries(Object.entries(obj).map(([key, value]) => [key, maskUrlSecrets(value, depth + 1)]));
   }
   return obj;
 }
