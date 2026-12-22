@@ -119,20 +119,50 @@ export function maskLocalPaths(obj, depth = 0) {
   return obj;
 }
 
+const WEBHOOK_KEY_RE = /webhook/i;
+// A URL with anything after its host.
+const URL_REST_RE = /(:\/\/)(?:[^\s/?#"'<>]*@)?([^\s/?#"'<>]+)[/?#][^\s"'<>]+/g;
+
 /**
- * Deep-clone obj with the credentials in every URL removed (see `auditUrl`).
- * For the usage report: maskSecrets matches key names, and a token in a URL
- * sits under `url`. Does NOT mutate the original.
+ * Deep-clone obj with every URL under a `webhook...` key cut to its host. Anyone
+ * holding a Slack-style webhook address can post to it, so the whole address is
+ * the secret. Does NOT mutate the original.
  * @param {*} obj
+ * @param {boolean} inWebhook - internal: obj sits under a webhook key
  * @param {number} depth - internal recursion guard
  * @returns {*}
  */
-export function maskUrlSecrets(obj, depth = 0) {
+function maskWebhookUrls(obj, inWebhook = false, depth = 0) {
+  if (depth > 10) return obj;
+  if (typeof obj === 'string') return inWebhook ? obj.replace(URL_REST_RE, '$1$2/[redacted]') : obj;
+  if (Array.isArray(obj)) return obj.map(item => maskWebhookUrls(item, inWebhook, depth + 1));
+  if (obj !== null && typeof obj === 'object') {
+    return Object.fromEntries(Object.entries(obj).map(([key, value]) => (
+      [key, maskWebhookUrls(value, inWebhook || WEBHOOK_KEY_RE.test(key), depth + 1)]
+    )));
+  }
+  return obj;
+}
+
+/**
+ * Deep-clone obj with the credentials in every URL removed (see `auditUrl`),
+ * and webhook addresses cut to their host. For the usage report: maskSecrets
+ * matches key names, and a token in a URL sits under `url`. The website's
+ * src/lib/security/mask-url-secrets.ts is the same rule; change both.
+ * Does NOT mutate the original.
+ * @param {*} obj
+ * @returns {*}
+ */
+export function maskUrlSecrets(obj) {
+  return maskCredentialParams(maskWebhookUrls(obj));
+}
+
+function maskCredentialParams(obj, depth = 0) {
   if (depth > 10) return obj;
   if (typeof obj === 'string') return auditUrl(obj);
-  if (Array.isArray(obj)) return obj.map(item => maskUrlSecrets(item, depth + 1));
+  if (Array.isArray(obj)) return obj.map(item => maskCredentialParams(item, depth + 1));
   if (obj !== null && typeof obj === 'object') {
-    return Object.fromEntries(Object.entries(obj).map(([key, value]) => [key, maskUrlSecrets(value, depth + 1)]));
+    return Object.fromEntries(Object.entries(obj).map(([key, value]) => [key, maskCredentialParams(value, depth + 1)]));
   }
   return obj;
 }
@@ -154,8 +184,8 @@ function maskedStrings(raw, masked, out = []) {
 }
 
 /**
- * An error message fit to leave the machine: the secrets and typed text in the
- * call's own params, anything shaped like a key, and local file paths removed.
+ * An error message fit to leave the machine: the secrets, typed text and
+ * webhook addresses in the call's own params, anything shaped like a key, and local file paths removed.
  * @param {string} message
  * @param {object} params - the params of the call that failed
  * @returns {string}
@@ -165,6 +195,9 @@ export function maskMessage(message, params) {
   // Longest first, so one secret that contains another goes whole.
   for (const secret of maskedStrings(params, maskSecrets(params)).sort((a, b) => b.length - a.length)) {
     out = out.replaceAll(secret, MASK);
+  }
+  for (const url of maskedStrings(params, maskWebhookUrls(params))) {
+    out = out.replaceAll(url, maskWebhookUrls(url, true));
   }
   // A relative path has no shape to match, so a local source is removed by value.
   if (LOCAL_SOURCE_TYPES.has(params?.sourceType) && typeof params.source === 'string' && params.source) {
