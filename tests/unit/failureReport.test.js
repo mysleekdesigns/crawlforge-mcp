@@ -107,6 +107,35 @@ test('the message is capped at 500 characters', () => {
   assert.equal(message('word '.repeat(400)).length, 500);
 });
 
+test('both usage reports leave URL credentials out, nested ones included', async (t) => {
+  const { default: authManager } = await import('../../src/core/AuthManager.js');
+  if (authManager.isCreatorMode()) return t.skip('creator mode');
+  const saved = { fetch: global.fetch, config: authManager.config, flush: authManager._flushPendingUsage };
+  const bodies = [];
+  authManager.config = { userId: 'u', apiKey: 'k' };
+  authManager._flushPendingUsage = async () => {};
+  global.fetch = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true }; };
+  const params = { url: 'https://a.io/x?token=SEKRET1&page=2', urls: [{ url: 'https://bob:SEKRET2@b.io/' }], prompt: 'read https://c.io/?sig=SEKRET3 now' };
+  const before = structuredClone(params);
+  try {
+    await authManager.reportUsage('scrape', 2, params);
+    await authManager.reportFailure('scrape', params, {}, 5);
+  } finally {
+    global.fetch = saved.fetch;
+    authManager.config = saved.config;
+    authManager._flushPendingUsage = saved.flush;
+  }
+  assert.equal(bodies.length, 2);
+  for (const { requestData } of bodies) {
+    assert.deepEqual(requestData, {
+      url: 'https://a.io/x?token=[redacted]&page=2',
+      urls: [{ url: 'https://b.io/' }],
+      prompt: 'read https://c.io/?sig=[redacted] now'
+    });
+  }
+  assert.deepEqual(params, before);
+});
+
 test('reportFailure sends 0 credits and masked params once, and queues nothing when it fails', async (t) => {
   const { default: authManager } = await import('../../src/core/AuthManager.js');
   if (authManager.isCreatorMode()) return t.skip('creator mode');

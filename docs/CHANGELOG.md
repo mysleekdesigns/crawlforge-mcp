@@ -5,6 +5,16 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.27.1] - 2026-12-22
+
+### Security
+- **A credential inside a URL no longer leaves your machine in the usage
+  report.** Parameters were masked by name, so `url: "https://...?token=..."`
+  was reported as written. `user:password@` is now removed, and the value of a
+  query or fragment parameter named like a credential is replaced, in every
+  parameter. A secret in the URL's path, or under a name that does not say what
+  it is, is still not recognised.
+
 ## [6.27.0] - 2026-12-22
 
 ### Added
