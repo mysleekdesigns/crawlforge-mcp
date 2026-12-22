@@ -118,6 +118,43 @@ export function maskLocalPaths(obj, depth = 0) {
   return obj;
 }
 
+// The same places inside a sentence. A quoted path is taken whole, spaces and
+// all; an unquoted one to the end of its line, since its end cannot be told.
+// The lookbehind keeps a URL's own "/home/" or "s://" out.
+const QUOTED_PATH_RE = /(["'`])((?:~[\\/]|file:\/\/|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|root|tmp|private|var|mnt|Volumes|media|opt|srv)\/)[^\n]*?)\1/g;
+const BARE_PATH_RE = /(?<![\w./-])(?:~[\\/]|file:\/\/|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|root|tmp|private|var|mnt|Volumes|media|opt|srv)\/)[^\n]*/g;
+
+/** Every string in `raw` that maskSecrets changed or dropped. */
+function maskedStrings(raw, masked, out = []) {
+  if (typeof raw === 'string') {
+    if (raw !== masked && raw.length >= PARTIAL_MASK_LEN) out.push(raw);
+  } else if (raw !== null && typeof raw === 'object') {
+    for (const key of Object.keys(raw)) maskedStrings(raw[key], masked?.[key], out);
+  }
+  return out;
+}
+
+/**
+ * An error message fit to leave the machine: the secrets and typed text in the
+ * call's own params, anything shaped like a key, and local file paths removed.
+ * @param {string} message
+ * @param {object} params - the params of the call that failed
+ * @returns {string}
+ */
+export function maskMessage(message, params) {
+  let out = message;
+  // Longest first, so one secret that contains another goes whole.
+  for (const secret of maskedStrings(params, maskSecrets(params)).sort((a, b) => b.length - a.length)) {
+    out = out.replaceAll(secret, MASK);
+  }
+  // A relative path has no shape to match, so a local source is removed by value.
+  if (LOCAL_SOURCE_TYPES.has(params?.sourceType) && typeof params.source === 'string' && params.source) {
+    out = out.replaceAll(params.source, maskPath(params.source));
+  }
+  out = out.replace(QUOTED_PATH_RE, (_, quote, path) => `${quote}${maskPath(path)}${quote}`).replace(BARE_PATH_RE, '[local file]');
+  return redactSecretsFromString(out);
+}
+
 /**
  * Redact secrets from an Error's message and stack.
  * Returns a new plain-object representation safe for logging.

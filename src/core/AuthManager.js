@@ -431,6 +431,37 @@ class AuthManager {
     }
   }
 
+  /**
+   * Log a failed call: 0 credits, the masked params and why it failed
+   * (src/server/failureReport.js). Best effort: nothing is owed, so a report
+   * that does not arrive is dropped, never queued to disk or retried.
+   */
+  async reportFailure(tool, requestData, failure, processingTime) {
+    if (this.isCreatorMode() || !this.config) return;
+    try {
+      const response = await fetch(`${this.apiEndpoint}/api/v1/usage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': this.config.apiKey
+        },
+        body: JSON.stringify({
+          tool,
+          creditsUsed: 0,
+          requestData: { ...maskLocalPaths(maskSecrets(requestData)), ...failure },
+          responseStatus: 500,
+          processingTime,
+          timestamp: new Date().toISOString(),
+          version: PACKAGE_VERSION
+        }),
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      logger.debug('Failed call not logged', { tool, error: error.message });
+    }
+  }
+
   async _appendPendingUsage(entry) {
     try {
       const configDir = path.dirname(this.pendingUsagePath);
