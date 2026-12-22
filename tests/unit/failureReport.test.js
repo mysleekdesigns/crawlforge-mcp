@@ -1,0 +1,132 @@
+/**
+ * A failed call is reported at 0 credits with a masked reason.
+ *
+ * Run: node --test --test-force-exit tests/unit/failureReport.test.js
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeWithAuth } from '../../src/server/withAuth.js';
+import { describeFailure } from '../../src/server/failureReport.js';
+import { markPreflightRefusal, requestContext } from '../../src/server/requestContext.js';
+
+function setup({ creatorMode = false, checkCredits = async () => true } = {}) {
+  const failures = [];
+  const charges = [];
+  const authManager = {
+    isCreatorMode: () => creatorMode,
+    getToolCost: () => 2,
+    checkCredits,
+    projectCost: () => ({ projected: 2, note: 'test' }),
+    reportUsage: async (...args) => { charges.push(args); },
+    reportFailure: async (tool, params, failure) => { failures.push({ tool, params, failure }); }
+  };
+  const logger = { info() {}, warn() {}, error() {}, debug() {} };
+  return { failures, charges, withAuth: makeWithAuth({ authManager, logger }) };
+}
+
+const failed = (text) => async () => ({ content: [{ type: 'text', text }], isError: true });
+const message = (text, params = {}) => describeFailure(null, text, params).error_message;
+
+test('a returned error is reported once, with code, message and target status, and no charge', async () => {
+  const ctx = setup();
+  const params = { url: 'https://shop.io/a' };
+  await ctx.withAuth('scrape', failed('{"error":"HTTP 404 Not Found","status":404}'))(params);
+  assert.deepEqual(ctx.charges, []);
+  assert.deepEqual(ctx.failures, [{
+    tool: 'scrape',
+    params,
+    failure: { error_code: 'TARGET_HTTP_ERROR', error_message: 'HTTP 404 Not Found', target_status: 404 }
+  }], 'and without our own Next step hint');
+});
+
+test('a success:false body and a throw are reported too', async () => {
+  const ctx = setup();
+  await ctx.withAuth('extract_structured', async () => ({
+    content: [{ type: 'text', text: '{"success":false,"error":"fetch failed"}' }]
+  }))({});
+  await assert.rejects(ctx.withAuth('crawl_deep', async () => {
+    throw Object.assign(new Error('boom'), { code: 'EBOOM' });
+  })({}));
+  assert.deepEqual(ctx.failures.map((f) => f.failure), [
+    { error_message: 'fetch failed' },
+    { error_code: 'EBOOM', error_message: 'boom' }
+  ]);
+});
+
+test('a refusal carries its code', async () => {
+  const ctx = setup();
+  await ctx.withAuth('scrape', async () => {
+    markPreflightRefusal('HOST_BLOCKED');
+    return { content: [{ type: 'text', text: '{"error":"refused"}' }], isError: true };
+  })({});
+  assert.equal(ctx.failures[0].failure.error_code, 'HOST_BLOCKED');
+});
+
+test('nothing is reported for a success, creator mode, a website request, or a refused credit check', async () => {
+  const ok = setup();
+  await ok.withAuth('scrape', async () => ({ content: [{ type: 'text', text: '{"a":1}' }] }))({});
+  const creator = setup({ creatorMode: true });
+  await creator.withAuth('scrape', failed('x'))({});
+  const internal = setup();
+  await requestContext.run({ internal: true }, () => internal.withAuth('scrape', failed('x'))({}));
+  const broke = setup({ checkCredits: async () => { throw new Error('Unable to verify credits'); } });
+  await assert.rejects(broke.withAuth('scrape', failed('x'))({}));
+  for (const ctx of [ok, creator, internal, broke]) assert.deepEqual(ctx.failures, []);
+});
+
+test('the message is withheld when the call asked for redact_pii', async () => {
+  const ctx = setup();
+  await assert.rejects(ctx.withAuth('scrape', async () => { throw new Error('jane@shop.io'); })({ redact_pii: true }));
+  assert.deepEqual(ctx.failures[0].failure, {});
+});
+
+test('the message drops secrets and typed text from the params', () => {
+  const params = {
+    llmConfig: { openai: { apiKey: 'not-key-shaped' } },
+    actions: [{ type: 'type', selector: '#p', text: 'hunter2!' }]
+  };
+  const out = message('rejected not-key-shaped after typing hunter2! in #p', params);
+  assert.doesNotMatch(out, /not-key-shaped|hunter2/);
+  assert.match(out, /#p/);
+});
+
+test('the message drops URL credentials and keeps the URL path', () => {
+  const out = message('Could not load https://bob:pw12@shop.io/home/a?page=2&token=abc');
+  assert.equal(out, 'Could not load https://shop.io/home/a?page=2&token=[redacted]');
+});
+
+test('the message drops local paths, spaces included', () => {
+  assert.equal(message("ENOENT: no such file, open '/Users/jane/Acme Corp/contract.pdf'"), "ENOENT: no such file, open '[local file].pdf'");
+  assert.equal(message('File not found: /home/jane/Acme Corp/contract.pdf'), 'File not found: [local file]');
+  assert.equal(message('File not found: C:\\Clients\\Acme\\a.pdf'), 'File not found: [local file]');
+  assert.doesNotMatch(message('Not found: clients/acme.pdf', { source: 'clients/acme.pdf', sourceType: 'pdf_file' }), /acme/);
+});
+
+test('the message is capped at 500 characters', () => {
+  assert.equal(message('word '.repeat(400)).length, 500);
+});
+
+test('reportFailure sends 0 credits and masked params once, and queues nothing when it fails', async (t) => {
+  const { default: authManager } = await import('../../src/core/AuthManager.js');
+  if (authManager.isCreatorMode()) return t.skip('creator mode');
+  const saved = { fetch: global.fetch, config: authManager.config, append: authManager._appendPendingUsage };
+  const bodies = [];
+  let queued = 0;
+  authManager.config = { userId: 'u', apiKey: 'k' };
+  authManager._appendPendingUsage = async () => { queued++; };
+  global.fetch = async (_url, init) => { bodies.push(JSON.parse(init.body)); throw new Error('offline'); };
+  try {
+    await authManager.reportFailure('scrape', { url: 'https://a.io', apiKey: 'supersecret1' }, { error_message: 'x' }, 5);
+  } finally {
+    global.fetch = saved.fetch;
+    authManager.config = saved.config;
+    authManager._appendPendingUsage = saved.append;
+  }
+  assert.equal(bodies.length, 1);
+  assert.equal(queued, 0);
+  assert.equal(bodies[0].creditsUsed, 0);
+  assert.equal(bodies[0].responseStatus, 500);
+  assert.equal(bodies[0].requestData.error_message, 'x');
+  assert.doesNotMatch(JSON.stringify(bodies[0]), /supersecret1/);
+});

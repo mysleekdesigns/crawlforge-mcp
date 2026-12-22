@@ -18,7 +18,8 @@
  *     SDK re-enters the handler with the reply and the terminal entry bills
  *     once, so a confirmation costs exactly what the call always cost (G4).
  *   - a failed call (an isError result, a JSON body with success:false, or a
- *     throw) is charged NOTHING and reports no usage: failures are free
+ *     throw) is charged NOTHING: failures are free. It is reported at 0 credits
+ *     with a masked reason (failureReport.js), off the response path
  *   - a call whose every page fetch was served from the page cache
  *     (src/core/pageCache.js) costs at most 1 credit (D1), says so in `cache`
  *     and `_cost.projection_note`, and logs `cache: 'hit'`
@@ -34,6 +35,7 @@ import { recordToolInvocation } from '../observability/tracing.js';
 import { isInternalRequest, pageCacheSummary, reportedActualCost, requestContext, servingServer } from './requestContext.js';
 import { appendFallbackHint } from './fallbackHints.js';
 import { failure, normalizeErrorResult } from './errorText.js';
+import { describeFailure } from './failureReport.js';
 import { CACHE_BLOCK_RESERVE, COST_BLOCK_RESERVE, INLINE_THRESHOLD_TOOLS, applyInlineThreshold } from './inlineThreshold.js';
 import { redactionApplies, redactionSurcharge, runRedactionStage } from './redaction.js';
 import { getResultStore } from '../core/ResultStore.js';
@@ -147,6 +149,7 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
       let redactionModelRan = false;
       let outcome = 'pending';
       let thrown = null;
+      let handlerRan = false;
       // A handler may report a lower spend (setActualCost). The projection is
       // the ceiling the caller saw before the call, so a report can only ever
       // lower the charge, never raise it.
@@ -161,6 +164,14 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         let spent = reported == null ? toolCost : Math.min(reported, toolCost);
         if (cacheHitPrice) spent = Math.max(Math.min(spent, CACHE_HIT_CREDITS), spent - cacheHitDiscount);
         return spent + (redactionModelRan ? redactionCost : 0);
+      };
+
+      // Not awaited: the caller does not wait for a log line.
+      const reportFailure = (parsed, text) => {
+        if (billingExempt) return;
+        try {
+          authManager.reportFailure(toolName, params, describeFailure(parsed, text, params), Date.now() - startTime);
+        } catch { /* never break the request path */ }
       };
 
       try {
@@ -193,6 +204,7 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
           }
         }
 
+        handlerRan = true;
         const result = await handler(params, ctx);
 
         // Phase 4.4: a multi-round-trip handler answers `input_required` when it
@@ -301,6 +313,8 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // error text (R24 4.5). Neither touches the charge, settled above.
         try {
           normalizeErrorResult(result);
+          // Before the hint, which is our own text.
+          if (isErrorResult) reportFailure(failure(result)?.parsed ?? null, result.content?.[0]?.text ?? '');
           appendFallbackHint(toolName, result, params);
         } catch { /* never break the request path */ }
 
@@ -315,9 +329,13 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
 
         return result;
       } catch (error) {
-        // A throw is a failure, and failures are free: nothing is reported.
+        // A throw is a failure, and failures are free. A throw from the credit
+        // check ran no tool, so it is not a tool failure to log.
         outcome = 'error';
         thrown = error;
+        if (handlerRan) {
+          reportFailure({ code: error?.code, message: String(error?.message ?? error) }, '');
+        }
         throw error;
       } finally {
         const durationMs = Date.now() - startTime;

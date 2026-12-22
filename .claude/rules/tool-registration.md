@@ -19,6 +19,6 @@ paths:
 ## Billing (`withAuth`)
 
 - Checks credits before execution (skipped in creator mode) and reports usage on success.
-- An error result bills half. A compliance refusal bills nothing (`preflightRefusal` in `src/server/requestContext.js`).
+- A failed call bills nothing. It is reported at 0 credits with a masked error code and message (`src/server/failureReport.js`), best effort and not awaited.
 - Handlers catch their own failures and return `{ content: [{ type: "text", text }], isError: true }`; `withAuth` appends the "Next step:" hint and logs one `tool invocation` line per call.
 - Creator mode (maintainer only) has unlimited access: `server.js` loads `.env` early and validates the secret by SHA256 hash comparison.

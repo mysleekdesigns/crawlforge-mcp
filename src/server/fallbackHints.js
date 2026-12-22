@@ -263,7 +263,7 @@ function movedToErrorPage(parsed, params = {}) {
 }
 
 /** The strings that describe what went wrong: the error fields, or the whole text. */
-function errorStrings(parsed, text) {
+export function errorStrings(parsed, text) {
   if (!parsed) return [text];
   const out = [parsed.error, parsed.message, parsed.details, parsed.error?.message];
   if (Array.isArray(parsed.errors)) out.push(...parsed.errors);
