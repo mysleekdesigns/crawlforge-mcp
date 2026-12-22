@@ -5,6 +5,25 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.26.1] - 2026-12-21
+
+### Fixed
+- **Checking for Camoufox no longer starts its download.** With the `camoufox`
+  package installed but its browser not fetched, the package's
+  `getLaunchPath()` does not throw: it starts a GitHub download in the
+  background. So `engine: "auto"` picked Camoufox and the launch failed
+  instead of using Chromium, and a refused GitHub request became an unhandled
+  rejection. The check now looks for the browser on disk first. Run
+  `npx camoufox fetch` to use Camoufox; until then `auto` runs Chromium and
+  says so in its fallback warning.
+
+### Security
+- **`npm audit` reports 0 vulnerabilities in this repo (was 26)**, including the
+  lockfile the Docker image is built from. `parse5` and `css-what` are pinned
+  to patched versions through `overrides`, which npm applies only here: an npm
+  install still resolves `parse5` 7 through `cheerio` until `cheerio` updates.
+  The unused `jest` dev dependencies are removed.
+
 ## [6.26.0] - 2026-12-21
 
 Most of this release is the `scrape_with_actions` fix plan from the
