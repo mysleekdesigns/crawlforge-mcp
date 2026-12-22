@@ -96,6 +96,12 @@ test('the message drops URL credentials and keeps the URL path', () => {
   assert.equal(out, 'Could not load https://shop.io/home/a?page=2&token=[redacted]');
 });
 
+test('the message cuts a webhook address from the params to its host', () => {
+  const url = 'http://hooks.slack.com/services/T0/B0/xyz';
+  const out = message(`Webhook URLs must use HTTPS. Received: ${url}`, { url: 'https://shop.io/a', webhook: { url } });
+  assert.equal(out, 'Webhook URLs must use HTTPS. Received: http://hooks.slack.com/[redacted]');
+});
+
 test('the message drops local paths, spaces included', () => {
   assert.equal(message("ENOENT: no such file, open '/Users/jane/Acme Corp/contract.pdf'"), "ENOENT: no such file, open '[local file].pdf'");
   assert.equal(message('File not found: /home/jane/Acme Corp/contract.pdf'), 'File not found: [local file]');
@@ -115,7 +121,7 @@ test('both usage reports leave URL credentials out, nested ones included', async
   authManager.config = { userId: 'u', apiKey: 'k' };
   authManager._flushPendingUsage = async () => {};
   global.fetch = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true }; };
-  const params = { url: 'https://a.io/x?token=SEKRET1&page=2', urls: [{ url: 'https://bob:SEKRET2@b.io/' }], prompt: 'read https://c.io/?sig=SEKRET3 now' };
+  const params = { url: 'https://a.io/x?token=SEKRET1&page=2', urls: [{ url: 'https://bob:SEKRET2@b.io/' }], prompt: 'read https://c.io/?sig=SEKRET3 now', webhook: { url: 'https://hooks.slack.com/services/T0/B0/SEKRET4', events: ['batch_failed'] }, notificationOptions: { slack: { webhookUrl: 'https://bob:pw@d.io?k=SEKRET5' } } };
   const before = structuredClone(params);
   try {
     await authManager.reportUsage('scrape', 2, params);
@@ -130,7 +136,9 @@ test('both usage reports leave URL credentials out, nested ones included', async
     assert.deepEqual(requestData, {
       url: 'https://a.io/x?token=[redacted]&page=2',
       urls: [{ url: 'https://b.io/' }],
-      prompt: 'read https://c.io/?sig=[redacted] now'
+      prompt: 'read https://c.io/?sig=[redacted] now',
+      webhook: { url: 'https://hooks.slack.com/[redacted]', events: ['batch_failed'] },
+      notificationOptions: { slack: { webhookUrl: 'https://d.io/[redacted]' } }
     });
   }
   assert.deepEqual(params, before);
