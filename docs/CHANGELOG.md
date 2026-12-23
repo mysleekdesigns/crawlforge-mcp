@@ -5,6 +5,12 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+### Removed
+- **The Google Custom Search path in Creator Mode.** Google discontinues that
+  API on 2027-01-01. Creator Mode without a CrawlForge API key now needs
+  `BRAVE_SEARCH_API_KEY`; `GOOGLE_API_KEY` and `GOOGLE_SEARCH_ENGINE_ID` are no
+  longer read. Searches made with a CrawlForge API key are unchanged.
+
 ## [6.27.3] - 2026-12-22
 
 ### Fixed

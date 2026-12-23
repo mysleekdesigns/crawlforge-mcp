@@ -7,7 +7,7 @@ paths:
 
 ## serp_rank (DataForSEO)
 
-- Reports where a target domain ranks in Google's real organic results for a keyword — the SERP position Google Custom Search / `search_web` cannot give. Never fabricates a rank.
+- Reports where a target domain ranks in Google's real organic results for a keyword — the SERP position `search_web` cannot give. Never fabricates a rank.
 - Backed by the DataForSEO Google Organic SERP API (Live Advanced, `POST /v3/serp/google/organic/live/advanced`, HTTP Basic auth); adapter in `adapters/dataforseoSearch.js`.
 - Credentials: `DATAFORSEO_LOGIN` / `DATAFORSEO_PASSWORD`, billed to the user's own DataForSEO account (~US$0.002 per 10 results of `depth`: $0.004 at the default `depth:20`, $0.02 at `depth:100`), separate from CrawlForge credits.
 - Unconfigured: returns `{ configured:false }` and charges 0 credits. Configured: 5 credits.

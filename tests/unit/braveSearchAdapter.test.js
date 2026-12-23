@@ -137,18 +137,17 @@ describe('BraveSearchAdapter', () => {
 });
 
 describe('SearchProviderFactory in Creator Mode', () => {
-  test('prefers Brave when BRAVE_SEARCH_API_KEY is set', () => {
+  test('uses Brave when BRAVE_SEARCH_API_KEY is set', () => {
     process.env.BRAVE_SEARCH_API_KEY = 'b';
-    process.env.GOOGLE_API_KEY = 'g';
-    process.env.GOOGLE_SEARCH_ENGINE_ID = 'cx';
     assert.ok(SearchProviderFactory.createAdapter(null, { creatorMode: true }) instanceof BraveSearchAdapter);
   });
 
-  test('falls back to Google without a Brave key', () => {
+  test('refuses without a Brave key, naming it, even with Google credentials set', () => {
     delete process.env.BRAVE_SEARCH_API_KEY;
     process.env.GOOGLE_API_KEY = 'g';
     process.env.GOOGLE_SEARCH_ENGINE_ID = 'cx';
-    assert.equal(SearchProviderFactory.createAdapter(null, { creatorMode: true }).constructor.name, 'GoogleSearchAdapter');
+    assert.throws(() => SearchProviderFactory.createAdapter(null, { creatorMode: true }), /BRAVE_SEARCH_API_KEY/);
+    assert.equal(SearchProviderFactory.isProviderAvailable(null, { creatorMode: true }), false);
   });
 
   test('a CrawlForge API key still wins outside Creator Mode', () => {
