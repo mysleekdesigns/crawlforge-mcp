@@ -23,6 +23,7 @@ import {
   scrapeFormatSurcharge
 } from './formats.js';
 import { SCRAPE_ESCALATION_SHAPE, SCRAPE_ESCALATION_CREDITS, aBrowserMightPass } from './escalation.js';
+import { suggestUrls } from './_suggestedUrls.js';
 import { toPublicUnit, parseChosenIndexes, groundingCheck, headingUnits, NOT_IN_EVIDENCE } from './_highlights.js';
 import { setActualCost } from '../../server/requestContext.js';
 import { fenceUntrusted } from '../../utils/untrustedContent.js';
@@ -578,8 +579,19 @@ export class UnifiedScrapeTool {
       }
       : {};
 
+    // Resolve <base href> once per document (if present) so link resolution
+    // matches how a browser would navigate, instead of always using finalUrl.
+    let docBaseUrl = finalUrl;
+    try {
+      const baseHref = $('base[href]').first().attr('href');
+      if (baseHref) docBaseUrl = new URL(baseHref, finalUrl).toString();
+    } catch { /* ignore invalid <base href>, fall back to finalUrl */ }
+
     if (!verdict || !verdict.success) {
       reportCost();
+      const suggestedUrls = verdict && !verdict.blocked && (status === 404 || status === 410)
+        ? suggestUrls(url, extractLinksFromDom($, finalUrl, docBaseUrl).links)
+        : [];
       return {
         success: false,
         url: finalUrl,
@@ -591,19 +603,12 @@ export class UnifiedScrapeTool {
           ? verdict.error
           : `The plain fetch was skipped because ${vendorDetected || 'a bot wall'} walled this host within the last 24 hours, and the stealth retry did not run: ${escalationError}`,
         ...(verdict?.blocked ? { blocked: verdict.blocked } : {}),
+        ...(suggestedUrls.length ? { suggested_urls: suggestedUrls } : {}),
         ...escalationFields,
         content: {},
         warnings: warnings.length > 0 ? warnings : undefined
       };
     }
-
-    // Resolve <base href> once per document (if present) so link resolution
-    // matches how a browser would navigate, instead of always using finalUrl.
-    let docBaseUrl = finalUrl;
-    try {
-      const baseHref = $('base[href]').first().attr('href');
-      if (baseHref) docBaseUrl = new URL(baseHref, finalUrl).toString();
-    } catch { /* ignore invalid <base href>, fall back to finalUrl */ }
 
     // For onlyMainContent: extract main-content html via Readability once
     let mainHtml = null;

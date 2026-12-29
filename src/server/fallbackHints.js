@@ -107,6 +107,10 @@ export const CLASS_HINTS = Object.freeze({
     'Do not retry it with this or any other tool; use a public URL.',
   not_found: () =>
     'The URL does not exist (HTTP 404, or the host does not resolve). Check it for typos, or find the right one with map_site on the site or search_web. Retrying it, or switching to stealth_mode, will not help.',
+  // scrape found a similar link on the site's own error page (_suggestedUrls.js).
+  not_found_suggested: (tool, { url }) =>
+    `The URL does not exist. The site's error page links to ${url}, which may be the page you want. ` +
+    'If it is not, find the right one with map_site on the site or search_web. Retrying the same URL, or switching to stealth_mode, will not help.',
   model_not_pulled: () =>
     'The named Ollama model is not installed: pull it (the error gives the command), or call again without `model` so an installed one is picked; list_ollama_models lists them.',
   refused: () =>
@@ -330,6 +334,9 @@ export function classifyError(parsed, text) {
 
 /** The hint for this result: the second-stage hint after an escalation, the error class's, else the tool's. */
 function hintFor(toolName, parsed, text, params) {
+  if (toolName === 'scrape' && parsed?.suggested_urls?.length) {
+    return CLASS_HINTS.not_found_suggested(toolName, { url: parsed.suggested_urls[0] });
+  }
   if (ESCALATING_TOOLS.has(toolName) && parsed?.escalated === true) return SCRAPE_ESCALATED_HINT;
   const c = classifyError(parsed, text);
   if (toolName === 'scrape_with_actions' && c?.cls === 'robots') {
