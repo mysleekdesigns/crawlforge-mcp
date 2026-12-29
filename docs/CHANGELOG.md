@@ -5,6 +5,27 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.28.0] - 2026-12-29
+
+### Added
+- **`scrape` suggests the right link when a page does not exist.** When a 404 or
+  410 page links to similar URLs on the same site, `suggested_urls` lists up to
+  three, closest first, and the next step names the first. `/privacy` on a site
+  that keeps it at `/legal/privacy` is the case that prompted it. Nothing extra
+  is fetched, and a suggestion is never opened for you.
+
+### Changed
+- **`map_site` says it can find a page.** Its description and the server
+  instructions now tell the model to pass `search` when it knows the site but
+  not the page, instead of guessing a URL.
+
+### Security
+- **The Docker image and the `.mcpb` bundle run a patched `domutils`.** Version 3,
+  which cheerio 1.2.0 needs, has six open advisories: a very deeply nested page
+  can use excessive CPU or overflow the stack. **An npm install still gets
+  `domutils` 3**, as in 6.27.3, because npm ignores a package's overrides. That
+  needs a new cheerio release.
+
 ### Removed
 - **The Google Custom Search path in Creator Mode.** Google discontinues that
   API on 2027-01-01. Creator Mode without a CrawlForge API key now needs
