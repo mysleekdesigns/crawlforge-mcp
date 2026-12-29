@@ -26,6 +26,7 @@
  * repeat-call reduction plan's 1.5: inputSchema gains `maxAge`. Regenerated
  * 2026-10-29 for branding roles: brandingOptions gains `computeStyles`,
  * `rawVariables` and `dtcg`, and the description names the new output.
+ * Regenerated 2026-12-29: outputSchema gains `suggested_urls`.
  *
  * The server is spawned with HOME pointed at a temp dir and an empty creator
  * secret so the real ~/.crawlforge is never read or written.

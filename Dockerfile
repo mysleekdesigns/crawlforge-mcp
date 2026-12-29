@@ -44,6 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy package files
 COPY package*.json ./
+COPY vendor ./vendor
 
 # Install all dependencies (including devDependencies for building)
 RUN npm ci && \
@@ -147,6 +148,7 @@ WORKDIR /app
 
 # Copy package files
 COPY package*.json ./
+COPY vendor ./vendor
 
 # Install all dependencies (including dev dependencies)
 RUN npm ci && npm cache clean --force

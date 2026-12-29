@@ -143,6 +143,7 @@ const scrapeShape = {
     vendor: z.string().optional(),
     evidence: z.string().optional()
   }).passthrough().optional().describe('Present when a bot-defence vendor served a challenge page; the fallback hint names the tool to try next'),
+  suggested_urls: z.array(z.string()).optional().describe('Present on a 404 or 410 whose error page links to similar URLs on the same site: up to 3, closest first, not fetched or checked'),
   escalated: z.boolean().optional().describe('Present only when escalate:true was passed: whether the blocked plain fetch was retried in the stealth browser. False means the plain fetch sufficed and the call is charged at the base price'),
   stealth: z.object({
     engine: z.string().optional(),

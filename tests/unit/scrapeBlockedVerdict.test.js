@@ -52,6 +52,8 @@ const ERROR_ROUTES = {
   '/cloudflare-403': [403, () => readFileSync(`${FIXTURES}cloudflare.html`, 'utf8'), {}],
   '/forbidden': [403, () => errorPage('Forbidden'), {}],
   '/missing': [404, () => errorPage('Not Found'), {}],
+  '/privacy': [404, () => errorPage('Not Found').replace('</body>', '<a href="/privacy">Here</a><a href="/pricing">Pricing</a><a href="/legal/privacy#top">Privacy</a><a href="https://other.example/privacy">Partner</a></body>'), {}],
+  '/gone/privacy': [410, () => errorPage('Gone').replace('</body>', '<a href="/legal/privacy">Privacy</a></body>'), {}],
   '/unavailable': [503, () => errorPage('Service Unavailable'), { 'Retry-After': '2' }],
   '/binary-403': [403, () => 'not a document', { 'Content-Type': 'application/octet-stream' }]
 };
@@ -160,6 +162,17 @@ describe('a non-2xx document reaches the verdict with its real status', () => {
     assert.equal(result.blocked, undefined);
     assert.match(result.error, /does not exist/);
     assert.doesNotMatch(result.error, /content returned/);
+    assert.equal('suggested_urls' in result, false, 'no similar link on the page, no field');
+  });
+
+  test('a 404 or 410 whose page links to a similar URL on the site suggests it', async () => {
+    for (const [path, status] of [['privacy', 404], ['gone/privacy', 410]]) {
+      const result = await scrape(path);
+      assert.equal(result.success, false);
+      assert.equal(result.status, status);
+      assert.deepEqual(result.content, {});
+      assert.deepEqual(result.suggested_urls, [`${baseUrl}/legal/privacy`]);
+    }
   });
 
   test('a binary 403 body is a fetch failure, not a verdict', async () => {

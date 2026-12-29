@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { SearchProviderFactory } from './adapters/searchProviderFactory.js';
-import { BraveSearchAdapter } from './adapters/braveSearch.js';
 import { CacheManager } from '../../core/cache/CacheManager.js';
 import { QueryExpander } from './queryExpander.js';
 import { ResultRanker } from './ranking/ResultRanker.js';
@@ -11,7 +10,7 @@ import { isCreatorModeVerified } from '../../core/creatorMode.js';
 import { searchViaSearxng } from './providers/searxng.js';
 
 /** The CrawlForge API's `provider` field, as a backend name. */
-const CRAWLFORGE_BACKENDS = { brave: 'Brave Search API', google: 'Google Custom Search API' };
+const CRAWLFORGE_BACKENDS = { brave: 'Brave Search API' };
 
 /** The backend the CrawlForge API reported serving a search with. */
 function crawlforgeBackend(provider) {
@@ -79,11 +78,11 @@ const SearchWebSchema = z.object({
 
 // Deduplication runs after the backend search, so asking the provider for
 // exactly `limit` items returns short whenever that page contains duplicates.
-// Over-fetch a small margin once and trim back to `limit` after dedup. Google
+// Over-fetch a small margin once and trim back to `limit` after dedup. The API
 // returns at most 10 items per request and bills per request, so the margin
 // never costs an extra backend search.
 const DEDUPE_OVERFETCH = 4;
-const GOOGLE_MAX_RESULTS_PER_REQUEST = 10;
+const MAX_RESULTS_PER_REQUEST = 10;
 // Deepest SearXNG page _executeViaSearxng reads to reach an offset.
 const SEARXNG_MAX_PAGES = 5;
 
@@ -126,7 +125,7 @@ export class SearchWebTool {
       this.searchAdapter = null;
       this.isCreatorModeFallback = false;
     } else {
-      // Create the search adapter (CrawlForge API proxy or Google Search API direct in Creator Mode)
+      // Create the search adapter (CrawlForge API proxy or Brave Search API direct in Creator Mode)
       try {
         this.searchAdapter = SearchProviderFactory.createAdapter(apiKey, {
           apiBaseUrl,
@@ -273,10 +272,10 @@ export class SearchWebTool {
           const searchParams = {
             query: searchQuery,
             num: Math.min(
-              GOOGLE_MAX_RESULTS_PER_REQUEST,
+              MAX_RESULTS_PER_REQUEST,
               localizedParams.limit + DEDUPE_OVERFETCH
             ),
-            start: localizedParams.offset + 1, // Google uses 1-based indexing
+            start: localizedParams.offset + 1, // the API uses 1-based indexing
             lr: localizedParams.lr || `lang_${localizedParams.lang}`,
             safe: localizedParams.safe_search ? 'active' : 'off',
             dateRestrict: this.getDateRestrict(localizedParams.time_range),
@@ -418,8 +417,8 @@ export class SearchWebTool {
         // is not repeated here: it is the same on every call, and a
         // queries:[...] batch carried one copy per query (R24 4.4).
         provider: this.isCreatorModeFallback ? {
-          name: this.creatorBackendName(),
-          backend: `${CRAWLFORGE_BACKENDS[this.creatorBackendName()]} (Creator Mode)`,
+          name: 'brave',
+          backend: `${CRAWLFORGE_BACKENDS.brave} (Creator Mode)`,
           note: 'Calling the search API directly. Production users use CrawlForge API.'
         } : {
           name: 'crawlforge',
@@ -467,7 +466,7 @@ export class SearchWebTool {
 
   /**
    * Execute search via a self-hosted SearXNG instance.
-   * Results are normalised to the same shape as the CrawlForge/Google path.
+   * Results are normalised to the same shape as the CrawlForge path.
    *
    * @param {Object} validated - Parsed & validated parameters from SearchWebSchema
    * @returns {Promise<Object>} Standard search_web response object
@@ -704,8 +703,8 @@ export class SearchWebTool {
   getStats() {
     return {
       provider: this.isCreatorModeFallback ? {
-        name: this.creatorBackendName(),
-        backend: `${CRAWLFORGE_BACKENDS[this.creatorBackendName()]} (Creator Mode)`,
+        name: 'brave',
+        backend: `${CRAWLFORGE_BACKENDS.brave} (Creator Mode)`,
         note: 'Calling the search API directly'
       } : {
         name: 'crawlforge',
@@ -720,19 +719,14 @@ export class SearchWebTool {
     };
   }
 
-  /** Which search API Creator Mode calls directly: 'brave' or 'google'. */
-  creatorBackendName() {
-    return this.searchAdapter instanceof BraveSearchAdapter ? 'brave' : 'google';
-  }
-
   getProviderInfo() {
     return {
-      activeProvider: this.isCreatorModeFallback ? this.creatorBackendName() : 'crawlforge',
+      activeProvider: this.isCreatorModeFallback ? 'brave' : 'crawlforge',
       backend: this.isCreatorModeFallback
-        ? `${CRAWLFORGE_BACKENDS[this.creatorBackendName()]} (Creator Mode)`
+        ? `${CRAWLFORGE_BACKENDS.brave} (Creator Mode)`
         : 'Web search via CrawlForge API',
       capabilities: SearchProviderFactory.getProviderCapabilities(
-        this.isCreatorModeFallback ? 'google' : 'crawlforge'
+        this.isCreatorModeFallback ? 'brave' : 'crawlforge'
       ),
       supportedProviders: SearchProviderFactory.getSupportedProviders(),
       isCreatorMode: this.isCreatorModeFallback || false

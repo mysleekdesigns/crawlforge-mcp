@@ -3,12 +3,10 @@
  *
  * Creates search adapter instances.
  * - Production: Uses the CrawlForge API's web search (users with CrawlForge API key)
- * - Creator Mode: Uses Brave Search API directly when BRAVE_SEARCH_API_KEY is set, else Google
- *   Custom Search (GOOGLE_API_KEY & GOOGLE_SEARCH_ENGINE_ID; discontinued by Google on 2027-01-01)
+ * - Creator Mode without a CrawlForge API key: Uses Brave Search API directly (BRAVE_SEARCH_API_KEY)
  */
 
 import { CrawlForgeSearchAdapter } from './crawlforgeSearch.js';
-import { GoogleSearchAdapter } from './googleSearch.js';
 import { BraveSearchAdapter } from './braveSearch.js';
 import { SEARCH_WEB_CREDITS } from '../batchSearch.js';
 
@@ -19,36 +17,23 @@ export class SearchProviderFactory {
    * @param {Object} options - Configuration options
    * @param {string} options.apiBaseUrl - Custom API base URL (optional)
    * @param {boolean} options.creatorMode - Whether Creator Mode is enabled
-   * @param {string} options.googleApiKey - Google API key (for Creator Mode)
-   * @param {string} options.googleSearchEngineId - Google Search Engine ID (for Creator Mode)
-   * @returns {CrawlForgeSearchAdapter|BraveSearchAdapter|GoogleSearchAdapter} Search adapter instance
+   * @param {string} options.braveApiKey - Brave Search API key (for Creator Mode)
+   * @returns {CrawlForgeSearchAdapter|BraveSearchAdapter} Search adapter instance
    */
   static createAdapter(apiKey, options = {}) {
-    // In Creator Mode without CrawlForge API key, call a search API directly:
-    // Brave when its key is set, Google Custom Search until that is switched off.
+    // In Creator Mode without CrawlForge API key, call Brave directly.
     if (!apiKey && options.creatorMode) {
       const braveApiKey = options.braveApiKey || process.env.BRAVE_SEARCH_API_KEY;
-      if (braveApiKey) {
-        console.error('🔍 Creator Mode: Using Brave Search API directly');
-        return new BraveSearchAdapter(braveApiKey);
-      }
-
-      const googleApiKey = options.googleApiKey || process.env.GOOGLE_API_KEY;
-      const googleSearchEngineId = options.googleSearchEngineId || process.env.GOOGLE_SEARCH_ENGINE_ID;
-
-      if (!googleApiKey || !googleSearchEngineId) {
+      if (!braveApiKey) {
         throw new Error(
-          'Creator Mode requires search API credentials. ' +
-          'Set BRAVE_SEARCH_API_KEY, or GOOGLE_API_KEY and GOOGLE_SEARCH_ENGINE_ID.\n' +
-          'Get credentials at:\n' +
-          '  - API Key: https://console.cloud.google.com/apis/credentials\n' +
-          '  - Search Engine ID: https://programmablesearchengine.google.com/'
+          'Creator Mode requires BRAVE_SEARCH_API_KEY or a CrawlForge API key.\n' +
+          'Get a Brave key at: https://api-dashboard.search.brave.com/'
         );
       }
 
       // Status message → stderr so stdout stays clean (MCP JSON-RPC / CLI --json).
-      console.error('🔍 Creator Mode: Using Google Search API directly');
-      return new GoogleSearchAdapter(googleApiKey, googleSearchEngineId);
+      console.error('🔍 Creator Mode: Using Brave Search API directly');
+      return new BraveSearchAdapter(braveApiKey);
     }
 
     // Production mode requires CrawlForge API key
@@ -68,7 +53,7 @@ export class SearchProviderFactory {
    * @returns {Array<string>} List of supported providers
    */
   static getSupportedProviders() {
-    return ['crawlforge', 'google'];
+    return ['crawlforge', 'brave'];
   }
 
   /**
@@ -81,12 +66,9 @@ export class SearchProviderFactory {
     // CrawlForge API key available
     if (apiKey) return true;
 
-    // Creator Mode with Brave or Google credentials
+    // Creator Mode with a Brave key
     if (options.creatorMode) {
-      if (options.braveApiKey || process.env.BRAVE_SEARCH_API_KEY) return true;
-      const googleApiKey = options.googleApiKey || process.env.GOOGLE_API_KEY;
-      const googleSearchEngineId = options.googleSearchEngineId || process.env.GOOGLE_SEARCH_ENGINE_ID;
-      return !!(googleApiKey && googleSearchEngineId);
+      return !!(options.braveApiKey || process.env.BRAVE_SEARCH_API_KEY);
     }
 
     return false;
@@ -94,14 +76,14 @@ export class SearchProviderFactory {
 
   /**
    * Get provider capabilities
-   * @param {string} provider - Provider name ('crawlforge' or 'google')
+   * @param {string} provider - Provider name ('crawlforge' or 'brave')
    * @returns {Object} Provider capabilities
    */
   static getProviderCapabilities(provider = 'crawlforge') {
-    if (provider === 'google') {
+    if (provider === 'brave') {
       return {
         requiresApiKey: true,
-        apiKeyType: 'Google API key + Search Engine ID',
+        apiKeyType: 'Brave Search API key',
         supportsPagination: true,
         supportsLanguageFilter: true,
         supportsDateFilter: true,
@@ -110,11 +92,11 @@ export class SearchProviderFactory {
         supportsSafeSearch: true,
         supportsLocalization: true,
         supportsCountryTargeting: true,
-        maxResultsPerRequest: 10,
-        rateLimit: 'Based on Google API quota',
+        maxResultsPerRequest: 20,
+        rateLimit: 'Based on your Brave plan',
         creditCost: 'N/A (direct API)',
         features: [
-          'Google Custom Search API',
+          'Brave Search API',
           'Full text search',
           'Image metadata',
           'Exact phrase matching',
@@ -128,9 +110,8 @@ export class SearchProviderFactory {
           'Rich snippets'
         ],
         benefits: [
-          'Direct Google API access',
+          'Direct Brave API access',
           'No proxy overhead',
-          'Full Google Search capabilities',
           'Creator Mode only'
         ]
       };
@@ -188,8 +169,8 @@ export class SearchProviderFactory {
         ...SearchProviderFactory.getProviderCapabilities('crawlforge')
       },
       {
-        name: 'google',
-        ...SearchProviderFactory.getProviderCapabilities('google')
+        name: 'brave',
+        ...SearchProviderFactory.getProviderCapabilities('brave')
       }
     ];
   }

@@ -325,6 +325,13 @@
         },
         "additionalProperties": {}
       },
+      "suggested_urls": {
+        "description": "Present on a 404 or 410 whose error page links to similar URLs on the same site: up to 3, closest first, not fetched or checked",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
       "escalated": {
         "description": "Present only when escalate:true was passed: whether the blocked plain fetch was retried in the stealth browser. False means the plain fetch sufficed and the call is charged at the base price",
         "type": "boolean"

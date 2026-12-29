@@ -15,7 +15,6 @@ services:
       - ENABLE_METRICS=true
       - MAX_WORKERS=5
       - QUEUE_CONCURRENCY=5
-      - SEARCH_PROVIDER=auto
     volumes:
       - .:/app
       - node_modules_dev:/app/node_modules
@@ -57,9 +56,7 @@ services:
       - ENABLE_METRICS=true
       - MAX_WORKERS=10
       - QUEUE_CONCURRENCY=10
-      - SEARCH_PROVIDER=auto
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
-      - GOOGLE_SEARCH_ENGINE_ID=${GOOGLE_SEARCH_ENGINE_ID:-}
+      - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
     volumes:
       - cache_prod:/app/cache
       - logs_prod:/app/logs

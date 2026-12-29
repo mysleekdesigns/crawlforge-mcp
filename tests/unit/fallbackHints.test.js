@@ -254,6 +254,13 @@ describe('error-class hints', () => {
     assert.match(CLASS_HINTS.not_found(), /map_site .* search_web/);
   });
 
+  test('a 404 with a similar link on the error page names that link', () => {
+    const body = { success: false, status: 404, error: 'answered with an error page', suggested_urls: ['https://a.com/legal/privacy', 'https://a.com/privacy-policy'] };
+    const hint = hintOf('scrape', textError(JSON.stringify(body)));
+    assert.match(hint, /links to https:\/\/a\.com\/legal\/privacy, which may be/);
+    assert.match(hint, /map_site .* search_web/);
+  });
+
   test('a timeout is told to retry once with a longer timeout', () => {
     assert.equal(hintOf('fetch_url', textError('Failed to fetch URL: Request timeout after 1500ms')), CLASS_HINTS.timeout());
     assert.equal(classifyError(null, 'page.goto: Timeout 30000ms exceeded.').cls, 'timeout');

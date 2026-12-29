@@ -68,6 +68,7 @@ web_modules/
 
 # Output of 'npm pack'
 *.tgz
+!vendor/domutils-compat-4.1.2.tgz
 
 # Output of 'mcpb pack' — built in CI and attached to the GitHub Release
 *.mcpb
