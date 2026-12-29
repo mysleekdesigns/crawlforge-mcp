@@ -44,6 +44,8 @@ test('instructions block fits the 2,048-char client cap and carries the routing 
   assert.match(text, /batch_scrape \(5\)/);
   assert.match(text, /Next step:/);
   assert.match(text, /result_handle -> read_result \(1\)/, 'Phase 2: the ladder routes a truncated result to read_result');
+  assert.match(text, /not the page -> map_site \(2\) with search; never guess a URL/);
+  assert.match(registrations().map_site, /To find one page on a site, pass `search`/);
 });
 
 test('all 31 tools are registered with a description under the cap', () => {
