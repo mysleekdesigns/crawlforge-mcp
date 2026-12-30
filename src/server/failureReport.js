@@ -1,7 +1,8 @@
 /**
  * failureReport - what a failed call sends to the usage log: an error code, the
  * message the caller was sent, and the target's HTTP status, under the keys the
- * website's request log reads (`error_code`, `error_message`, `target_status`).
+ * website's request log reads (`error_code`, `error_message`, `target_status`,
+ * `blocked_vendor`, `next_step`).
  *
  * This text leaves the machine, and it can quote what the caller passed in, so
  * the message is masked: the call's own secrets and typed text, anything shaped
@@ -35,18 +36,23 @@ const CODE_BY_CLASS = {
  * @param {object|null} parsed - the failed result's JSON body, or null for plain text
  * @param {string} text - the failed result's text, or a thrown error's message
  * @param {object} params - the call's params, whose secrets the message must not repeat
- * @returns {{ error_code?: string, error_message?: string, target_status?: number }}
+ * @param {string} [nextStep] - the next step the caller was sent
+ * @returns {{ error_code?: string, error_message?: string, target_status?: number, blocked_vendor?: string, next_step?: string }}
  */
-export function describeFailure(parsed, text, params) {
+export function describeFailure(parsed, text, params, nextStep) {
+  const vendor = typeof parsed?.blocked?.vendor === 'string' ? parsed.blocked.vendor : '';
+  const masked = (value) => auditUrl(maskMessage(value, params)).slice(0, MAX_MESSAGE_CHARS);
   const code = [parsed?.code, parsed?.error_code, parsed?.error?.code].find((c) => typeof c === 'string' && c)
     ?? preflightRefusal()
+    ?? (vendor ? 'BLOCKED' : undefined)
     ?? CODE_BY_CLASS[classifyError(parsed, text)?.cls];
-  const message = params?.redact_pii ? '' : auditUrl(maskMessage(cleanErrorText([...new Set(errorStrings(parsed, text))].join(' | ')), params))
-    .slice(0, MAX_MESSAGE_CHARS);
+  const message = params?.redact_pii ? '' : masked(cleanErrorText([...new Set(errorStrings(parsed, text))].join(' | ')));
   const status = parsed?.status ?? parsed?.statusCode;
   return {
     ...(code ? { error_code: code.slice(0, 64) } : {}),
     ...(message ? { error_message: message } : {}),
-    ...(Number.isInteger(status) && status >= 400 ? { target_status: status } : {})
+    ...(Number.isInteger(status) && status >= 400 ? { target_status: status } : {}),
+    ...(vendor ? { blocked_vendor: vendor.slice(0, 64) } : {}),
+    ...(nextStep && !params?.redact_pii ? { next_step: masked(nextStep) } : {})
   };
 }
