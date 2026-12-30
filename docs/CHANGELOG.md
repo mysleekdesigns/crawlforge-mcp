@@ -5,6 +5,20 @@
 All notable changes to CrawlForge MCP Server will be documented in this file.
 ## [Unreleased]
 
+## [6.28.1] - 2026-12-30
+
+### Fixed
+- **The request log names the bot wall behind a failed call.** A page that
+  served a challenge was reported with no error code. It is now `BLOCKED`, with
+  the vendor (`cloudflare`, `vercel`).
+- **The request log shows the next step your client was given.** It goes through
+  the same masking as the error message, and is left out when the call asked for
+  `redact_pii`. Failed calls are still free.
+
+### Security
+- **The Docker image and the `.mcpb` bundle use `ua-parser-js` 2.0.11**, which
+  clears a moderate advisory (GHSA-xmcr-vgrj-vxj8).
+
 ## [6.28.0] - 2026-12-29
 
 ### Added
