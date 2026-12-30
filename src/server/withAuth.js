@@ -33,7 +33,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isInputRequiredResult } from '@modelcontextprotocol/server';
 import { recordToolInvocation } from '../observability/tracing.js';
 import { isInternalRequest, pageCacheSummary, reportedActualCost, requestContext, servingServer } from './requestContext.js';
-import { appendFallbackHint } from './fallbackHints.js';
+import { appendFallbackHint, nextStepOf } from './fallbackHints.js';
 import { failure, normalizeErrorResult } from './errorText.js';
 import { describeFailure } from './failureReport.js';
 import { CACHE_BLOCK_RESERVE, COST_BLOCK_RESERVE, INLINE_THRESHOLD_TOOLS, applyInlineThreshold } from './inlineThreshold.js';
@@ -167,10 +167,10 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
       };
 
       // Not awaited: the caller does not wait for a log line.
-      const reportFailure = (parsed, text) => {
+      const reportFailure = (parsed, text, nextStep) => {
         if (billingExempt) return;
         try {
-          authManager.reportFailure(toolName, params, describeFailure(parsed, text, params), Date.now() - startTime);
+          authManager.reportFailure(toolName, params, describeFailure(parsed, text, params, nextStep), Date.now() - startTime);
         } catch { /* never break the request path */ }
       };
 
@@ -313,10 +313,14 @@ export function makeWithAuth({ authManager, logger, metrics = null, mcpServer = 
         // error text (R24 4.5). Neither touches the charge, settled above.
         try {
           normalizeErrorResult(result);
-          // Before the hint, which is our own text.
-          if (isErrorResult) reportFailure(failure(result)?.parsed ?? null, result.content?.[0]?.text ?? '');
+        } catch { /* never break the request path */ }
+        // Read before the hint, which is our own text and is reported apart.
+        const failedBody = failure(result)?.parsed ?? null;
+        const failedText = result?.content?.[0]?.text ?? '';
+        try {
           appendFallbackHint(toolName, result, params);
         } catch { /* never break the request path */ }
+        if (isErrorResult) reportFailure(failedBody, failedText, nextStepOf(result));
 
         // creditCost === 0 means a genuinely free call (e.g. serp_rank when
         // DataForSEO is unconfigured — a no-op). Emit NO usage event at all so

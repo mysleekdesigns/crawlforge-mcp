@@ -354,6 +354,12 @@ function hintFor(toolName, parsed, text, params) {
   return c ? CLASS_HINTS[c.cls](toolName, c.params) : FALLBACK_HINTS[toolName];
 }
 
+/** The next step a failed result carries once appendFallbackHint has run. */
+export function nextStepOf(result) {
+  const parsed = failure(result)?.parsed;
+  return parsed ? parsed.next_step : result?.content?.[0]?.text?.match(/\nNext step: ([\s\S]+)$/)?.[1];
+}
+
 /**
  * Append the hint for `toolName` to a failed result in place: `isError: true`,
  * or a JSON body with `success: false` (several tools return that without the

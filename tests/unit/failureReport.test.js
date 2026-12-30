@@ -33,11 +33,41 @@ test('a returned error is reported once, with code, message and target status, a
   const params = { url: 'https://shop.io/a' };
   await ctx.withAuth('scrape', failed('{"error":"HTTP 404 Not Found","status":404}'))(params);
   assert.deepEqual(ctx.charges, []);
-  assert.deepEqual(ctx.failures, [{
+  const { next_step: nextStep, ...failure } = ctx.failures[0].failure;
+  assert.equal(ctx.failures.length, 1);
+  assert.deepEqual({ ...ctx.failures[0], failure }, {
     tool: 'scrape',
     params,
     failure: { error_code: 'TARGET_HTTP_ERROR', error_message: 'HTTP 404 Not Found', target_status: 404 }
-  }], 'and without our own Next step hint');
+  }, 'the message is without our own Next step hint');
+  assert.match(nextStep, /does not exist/);
+});
+
+test('a bot wall is reported with its code, vendor and the next step the caller got', async () => {
+  const ctx = setup();
+  const body = { success: false, status: 429, error: 'vercel served a challenge page', blocked: { vendor: 'vercel', evidence: 'title' } };
+  const result = await ctx.withAuth('scrape', async () => ({ content: [{ type: 'text', text: JSON.stringify(body) }] }))({});
+  const { failure } = ctx.failures[0];
+  assert.equal(failure.error_code, 'BLOCKED');
+  assert.equal(failure.blocked_vendor, 'vercel');
+  assert.equal(failure.target_status, 429);
+  assert.ok(failure.next_step);
+  assert.equal(failure.next_step, JSON.parse(result.content[0].text).next_step.slice(0, 500));
+});
+
+test('a plain-text failure reports its next step apart from the message', async () => {
+  const ctx = setup();
+  await ctx.withAuth('scrape', failed('robots.txt on a.io disallows this path'))({});
+  const { failure } = ctx.failures[0];
+  assert.equal(failure.error_message, 'robots.txt on a.io disallows this path');
+  assert.ok(failure.next_step);
+  assert.doesNotMatch(failure.next_step, /^Next step:/);
+});
+
+test('the next step is masked, and withheld with redact_pii', () => {
+  const step = 'Read https://bob:pw12@a.io/x instead';
+  assert.equal(describeFailure(null, 'x', {}, step).next_step, 'Read https://a.io/x instead');
+  assert.equal(describeFailure(null, 'x', { redact_pii: true }, step).next_step, undefined);
 });
 
 test('a success:false body and a throw are reported too', async () => {
@@ -48,7 +78,7 @@ test('a success:false body and a throw are reported too', async () => {
   await assert.rejects(ctx.withAuth('crawl_deep', async () => {
     throw Object.assign(new Error('boom'), { code: 'EBOOM' });
   })({}));
-  assert.deepEqual(ctx.failures.map((f) => f.failure), [
+  assert.deepEqual(ctx.failures.map(({ failure: { next_step: _step, ...rest } }) => rest), [
     { error_message: 'fetch failed' },
     { error_code: 'EBOOM', error_message: 'boom' }
   ]);
